@@ -94,10 +94,11 @@ Windows 也可双击仓库里的 `PeakComb_GUI.bat`。
 
 可选依赖：**Fityk / `cfityk.exe`**。查找顺序：
 
-1. 环境变量 `PEAKCOMB_CFITYK`
-2. 本仓库 `Fityk\`
-3. `E:\Vibe_coding\PeakTrace\Fityk\cfityk.exe`（本机 PeakTrace 安装）
-4. `PATH` / Program Files
+1. 显式指定的 `cfityk` 路径
+2. 环境变量 `PEAKCOMB_CFITYK`、`FITYK_FLOW_CFITYK`
+3. `PATH`
+4. 本仓库的 `Fityk` 目录、同级 `PeakTrace/Fityk` 目录
+5. Program Files
 
 没有 `cfityk` 时，GUI 预览和 `--nnls-only` 导出仍然可用。Distribution 模式的实际分量数超过 30 时，即使找到 `cfityk` 也保持 NNLS，不进入 Fityk 拟合。
 

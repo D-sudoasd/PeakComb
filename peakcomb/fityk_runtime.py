@@ -15,7 +15,7 @@ from .analysis import components_from_arrays
 PEAKCOMB_CFITYK_ENV = "PEAKCOMB_CFITYK"
 PEAKTRACE_CFITYK_ENV = "FITYK_FLOW_CFITYK"
 RAW_ID_RE = re.compile(r"^%_(\S+)$")
-PEAKTRACE_ROOT = Path(r"E:\Vibe_coding\PeakTrace")
+PEAKTRACE_ROOT = Path(__file__).resolve().parent.parent.parent / "PeakTrace"
 
 
 class FitykRuntimeError(RuntimeError):
