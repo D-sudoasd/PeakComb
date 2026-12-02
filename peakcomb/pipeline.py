@@ -35,9 +35,9 @@ def ensure_seeds(session: Session, spectrum: Spectrum) -> list[PeakSeed]:
     return seed_peaks(session, spectrum)
 
 
-def preview_fit(session: Session, spectrum: Spectrum) -> FitResult:
+def preview_fit(session: Session, spectrum: Spectrum, *, device: str = "auto") -> FitResult:
     seeds = ensure_seeds(session, spectrum)
-    return nnls_preview(session, spectrum, seeds)
+    return nnls_preview(session, spectrum, seeds, device=device)
 
 
 def _should_try_fityk(session: Session, seeds: list[PeakSeed], cfityk_path: str | None) -> bool:
@@ -54,13 +54,23 @@ def official_fit(
     work_dir: str | Path,
     *,
     force_nnls: bool = False,
+    device: str = "auto",
 ) -> FitResult:
     seeds = ensure_seeds(session, spectrum)
-    preview = nnls_preview(session, spectrum, seeds)
+    will_use_fityk = (not force_nnls) and _should_try_fityk(session, seeds, session.cfityk_path)
+    preview = nnls_preview(
+        session,
+        spectrum,
+        seeds,
+        device=device,
+        refine_hwhm=(not will_use_fityk) and bool(session.refine_shared_fwhm),
+        downsample=will_use_fityk,
+    )
     work = Path(work_dir)
     work.mkdir(parents=True, exist_ok=True)
-    if force_nnls or not _should_try_fityk(session, seeds, session.cfityk_path):
+    if not will_use_fityk:
         preview.fitter = "nnls_fallback" if force_nnls or detect_cfityk(session.cfityk_path or None) is None else preview.fitter
+        expected_fwhm = preview.components[0].fwhm if preview.components else session.fwhm
         if preview.fitter != "preview_nnls":
             preview.qc = build_qc(
                 preview.components,
@@ -73,7 +83,7 @@ def official_fit(
                 fitter=preview.fitter,
                 design_cond=preview.qc.design_cond,
                 empty_area_frac=session.empty_area_frac,
-                expected_fwhm=session.fwhm,
+                expected_fwhm=expected_fwhm,
                 extra_warnings=list(preview.qc.warnings),
             )
         preview.work_dir = work
@@ -113,6 +123,7 @@ def official_fit(
             hwhm=components[0].hwhm if components else session.hwhm,
             shape=components[0].shape if components else session.shape,
             background=preview.y_bkg,
+            device=device,
         )
         # Recompute background-free peak sum; keep NNLS background as the local baseline.
         y_fit = peak_curves.sum(axis=0) + preview.y_bkg
