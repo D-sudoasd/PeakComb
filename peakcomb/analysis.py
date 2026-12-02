@@ -6,7 +6,7 @@ import math
 
 import numpy as np
 
-from .kernel import pseudo_voigt, pseudo_voigt_area
+from .kernel import peak_design_matrix, pseudo_voigt, pseudo_voigt_area
 from .models import (
     AXIS_D_A,
     AXIS_Q_INV_A,
@@ -99,18 +99,21 @@ def evaluate_model(
     hwhm: float,
     shape: float,
     background: np.ndarray | None,
+    device: str = "auto",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    peak_curves = np.zeros((len(seeds), x.size), dtype=float)
-    for index, (seed, height) in enumerate(zip(seeds, heights, strict=True)):
-        peak_curves[index] = pseudo_voigt(
-            x,
-            height=float(height),
-            center=float(seed.center),
-            hwhm=hwhm,
-            shape=shape,
-        )
-    y_peaks = peak_curves.sum(axis=0) if len(seeds) else np.zeros_like(x, dtype=float)
-    y_bkg = np.zeros_like(x, dtype=float) if background is None else np.asarray(background, dtype=float)
+    if len(heights) != len(seeds):
+        raise ValueError("seeds and heights must have matching lengths.")
+    xv = np.asarray(x, dtype=float)
+    if len(seeds) == 0:
+        peak_curves = np.zeros((0, xv.size), dtype=float)
+        y_peaks = np.zeros_like(xv, dtype=float)
+    else:
+        centers = np.array([float(seed.center) for seed in seeds], dtype=float)
+        h_vec = np.asarray(heights, dtype=float).reshape(-1)
+        basis = peak_design_matrix(xv, centers, hwhm=hwhm, shape=shape, device=device)
+        peak_curves = (basis * h_vec[None, :]).T.copy()
+        y_peaks = peak_curves.sum(axis=0)
+    y_bkg = np.zeros_like(xv, dtype=float) if background is None else np.asarray(background, dtype=float)
     return y_bkg, y_peaks + y_bkg, peak_curves
 
 

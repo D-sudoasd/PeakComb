@@ -6,6 +6,8 @@ import math
 
 import numpy as np
 
+from .gpu import peak_design_matrix_batch_gpu, peak_design_matrix_gpu
+
 LN2 = math.log(2.0)
 GAUSS_AREA_FACTOR = math.sqrt(math.pi / LN2)
 LORENTZ_AREA_FACTOR = math.pi
@@ -80,6 +82,7 @@ def peak_design_matrix(
     *,
     hwhm: float,
     shape: float,
+    device: str = "auto",
 ) -> np.ndarray:
     centers = np.asarray(centers, dtype=float).reshape(-1)
     if centers.size == 0:
@@ -88,7 +91,18 @@ def peak_design_matrix(
     if width == 0.0:
         raise ValueError("hwhm must be non-zero.")
     eta = float(shape)
-    z = (np.asarray(x, dtype=float)[:, None] - centers[None, :]) / width
-    gaussian = np.exp(-LN2 * z * z)
-    lorentzian = 1.0 / (1.0 + z * z)
-    return (1.0 - eta) * gaussian + eta * lorentzian
+    if eta < 0.0 or eta > 1.0:
+        raise ValueError("shape must be in [0, 1].")
+    return peak_design_matrix_gpu(x, centers, hwhm=width, shape=eta, device=device)
+
+
+def peak_design_matrix_batch(
+    x: np.ndarray,
+    centers: np.ndarray,
+    hwhms: np.ndarray,
+    *,
+    shape: float,
+    device: str = "auto",
+) -> np.ndarray:
+    """Evaluate PseudoVoigt comb basis `(B, M, P)` across `B` shared `$hwhm` values."""
+    return peak_design_matrix_batch_gpu(x, centers, hwhms, shape=shape, device=device)

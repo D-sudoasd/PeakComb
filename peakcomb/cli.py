@@ -40,6 +40,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--d0", type=float, default=None)
     parser.add_argument("--preview-only", action="store_true")
     parser.add_argument("--nnls-only", action="store_true")
+    parser.add_argument("--refine-fwhm", action="store_true", help="Refine shared FWHM ($hwhm)")
+    parser.add_argument(
+        "--device",
+        choices=["auto", "gpu", "cupy", "opencl", "cpu"],
+        default="auto",
+        help="Compute backend for NNLS comb & basis evaluation (default: auto -> discrete GPU)",
+    )
     parser.add_argument("--cfityk", default="")
     return parser
 
@@ -79,6 +86,7 @@ def main(argv: list[str] | None = None) -> int:
         baseline_method=args.baseline,
         mode=FitMode(args.mode),
         fwhm=args.fwhm,
+        refine_shared_fwhm=bool(args.refine_fwhm),
         shape=args.shape,
         background=BackgroundKind(args.background),
         n_peaks=len(peaks) if peaks else n_peaks,
@@ -91,9 +99,9 @@ def main(argv: list[str] | None = None) -> int:
     seed_peaks(session, spectrum)
     out = Path(args.out)
     if args.preview_only:
-        result = preview_fit(session, spectrum)
+        result = preview_fit(session, spectrum, device=args.device)
     else:
-        result = official_fit(session, spectrum, out, force_nnls=args.nnls_only)
+        result = official_fit(session, spectrum, out, force_nnls=args.nnls_only, device=args.device)
     export_run(result, out, session)
     print(f"fitter={result.fitter} rwp={result.qc.rwp:.4g} n={result.qc.n_peaks} out={out}")
     return 0
