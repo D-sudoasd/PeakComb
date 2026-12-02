@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
 
 from .. import __version__
 from ..analysis import half_max_fwhm, slice_window
-from ..baseline import BASELINE_METHODS, pybaselines_available, subtract_in_window
+from ..baseline import BASELINE_METHODS, subtract_in_window
 from ..export import export_run
 from ..fityk_runtime import detect_cfityk
 from ..mechanics import D0_AREA_WEIGHTED, D0_MANUAL, D0_PEAK_MAX, analyze_components

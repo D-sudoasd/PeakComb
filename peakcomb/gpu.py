@@ -12,7 +12,7 @@ from dataclasses import dataclass
 import math
 import os
 import threading
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import warnings
 
 import numpy as np
@@ -25,11 +25,15 @@ DEFAULT_VRAM_FRACTION = 0.65
 
 DEVICE_ENV_VAR = "PEAKCOMB_DEVICE"
 GPU_ENABLE_ENV_VAR = "PEAKCOMB_GPU"
+GLOBAL_GPU_ENABLE_ENV_VAR = "SYNRAD_GPU"
+
+_DISABLE_TOKENS = frozenset({"0", "false", "no", "off", "disable", "disabled"})
+_DOMAIN_ERRORS = (ValueError, TypeError, KeyError, IndexError)
 
 _LOCK = threading.RLock()
 _CACHED_BACKENDS: Dict[str, "GPUDeviceInfo"] = {}
 _CUPY_KERNELS: Dict[str, Any] = {}
-_OPENCL_RUNTIMES: Dict[Tuple[int, int], Tuple[Any, Any, Dict[str, Any]]] = {}
+_OPENCL_RUNTIMES: Dict[Tuple[int, int], Tuple[Any, Any, Dict[str, Any], threading.RLock]] = {}
 
 
 @dataclass(frozen=True)
@@ -52,10 +56,13 @@ class GPUDeviceInfo:
 
 def _env_disables_gpu() -> bool:
     raw_flag = os.environ.get(GPU_ENABLE_ENV_VAR, "").strip().lower()
-    if raw_flag in {"0", "false", "no", "off", "disable", "disabled"}:
-        return True
+    if raw_flag:
+        return raw_flag in _DISABLE_TOKENS
     raw_dev = os.environ.get(DEVICE_ENV_VAR, "").strip().lower()
-    return raw_dev in {"cpu", "none", "off", "false", "0"}
+    if raw_dev:
+        return raw_dev in {"cpu", "none", "off", "false", "0"}
+    raw_global = os.environ.get(GLOBAL_GPU_ENABLE_ENV_VAR, "").strip().lower()
+    return raw_global in _DISABLE_TOKENS
 
 
 def normalize_device_request(device: Optional[str] = None) -> str:
@@ -131,13 +138,19 @@ def select_opencl_device(
     candidates: List[Tuple[Tuple[int, int, int, int, int], int, int, Any, Any]] = []
     for p_idx, plat in enumerate(platforms):
         try:
-            devs = plat.get_devices(device_type=gpu_type) if gpu_type is not None else plat.get_devices()
+            all_devs = plat.get_devices()
         except Exception:
+            if gpu_type is None:
+                continue
             try:
-                devs = plat.get_devices()
+                all_devs = plat.get_devices(device_type=gpu_type)
             except Exception:
                 continue
-        for d_idx, dev in enumerate(devs):
+        for d_idx, dev in enumerate(all_devs):
+            if gpu_type is not None:
+                dev_type = getattr(dev, "type", None)
+                if dev_type is not None and not (int(dev_type) & int(gpu_type)):
+                    continue
             score = score_opencl_device(plat, dev)
             if require_fp64 and not bool(score[3]):
                 continue
@@ -178,138 +191,6 @@ void pseudovoigt_comb_batch_f64(const double* __restrict__ x,
     double g = exp(-0.69314718055994530942 * z2);
     double l = 1.0 / (1.0 + z2);
     out[idx] = (1.0 - eta) * g + eta * l;
-}
-
-extern "C" __global__
-void batched_fista_gram_shared_f64(const double* __restrict__ G_all,
-                                   const double* __restrict__ c_all,
-                                   const double* __restrict__ inv_lips,
-                                   double* __restrict__ w_out,
-                                   const int B,
-                                   const int K,
-                                   const int max_iter) {
-    int b = blockIdx.x;
-    if (b >= B || K > 512) return;
-    int tid = threadIdx.x;
-
-    __shared__ double s_w[512];
-    __shared__ double s_z[512];
-    __shared__ double s_c[512];
-    __shared__ double s_wn[512];
-    __shared__ double s_red[256];
-    __shared__ double s_t;
-
-    const double* G = G_all + ((size_t)b) * K * K;
-    const double* c = c_all + ((size_t)b) * K;
-    double inv_l = inv_lips[b];
-
-    for (int i = tid; i < K; i += blockDim.x) {
-        s_w[i] = 0.0;
-        s_z[i] = 0.0;
-        s_c[i] = c[i];
-    }
-    if (tid == 0) {
-        s_t = 1.0;
-    }
-    __syncthreads();
-
-    for (int it = 0; it < max_iter; ++it) {
-        double local_dot = 0.0;
-        for (int i = tid; i < K; i += blockDim.x) {
-            const double* grow = G + ((size_t)i) * K;
-            double acc = 0.0;
-            for (int j = 0; j < K; ++j) {
-                acc += grow[j] * s_z[j];
-            }
-            double grad = acc - s_c[i];
-            double wn = s_z[i] - inv_l * grad;
-            if (wn < 0.0) wn = 0.0;
-            s_wn[i] = wn;
-            local_dot += (s_z[i] - wn) * (wn - s_w[i]);
-        }
-        s_red[tid] = local_dot;
-        __syncthreads();
-
-        for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-            if (tid < stride) {
-                s_red[tid] += s_red[tid + stride];
-            }
-            __syncthreads();
-        }
-
-        bool restart = (s_red[0] > 0.0);
-        double t_cur = s_t;
-        double t_next = restart ? 1.0 : (0.5 * (1.0 + sqrt(1.0 + 4.0 * t_cur * t_cur)));
-        double beta = restart ? 0.0 : ((t_cur - 1.0) / t_next);
-
-        for (int i = tid; i < K; i += blockDim.x) {
-            double wn = s_wn[i];
-            double w_old = s_w[i];
-            s_z[i] = restart ? wn : (wn + beta * (wn - w_old));
-            s_w[i] = wn;
-        }
-        if (tid == 0) {
-            s_t = t_next;
-        }
-        __syncthreads();
-    }
-
-    double* out_row = w_out + ((size_t)b) * K;
-    for (int i = tid; i < K; i += blockDim.x) {
-        out_row[i] = s_w[i];
-    }
-}
-
-extern "C" __global__
-void batched_pgs_gram_warp_f64(const double* __restrict__ G_all,
-                               const double* __restrict__ c_all,
-                               double* __restrict__ w_out,
-                               const int B,
-                               const int K,
-                               const int sweeps) {
-    // 1 warp (32 threads) per batch item b; K <= 1024 in shared memory
-    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    int lane = threadIdx.x & 31;
-    int local_warp = threadIdx.x >> 5;
-    if (warp_id >= B || K > 1024) return;
-
-    // 4 warps per 128-thread block -> 4 * 1024 doubles = 32 KB shared memory
-    __shared__ double s_w_block[4][1024];
-    double* s_w = s_w_block[local_warp];
-
-    const double* G = G_all + ((size_t)warp_id) * K * K;
-    const double* c = c_all + ((size_t)warp_id) * K;
-
-    for (int i = lane; i < K; i += 32) {
-        s_w[i] = 0.0;
-    }
-    __syncwarp();
-
-    for (int sw = 0; sw < sweeps; ++sw) {
-        for (int i = 0; i < K; ++i) {
-            const double* grow = G + ((size_t)i) * K;
-            double acc = 0.0;
-            for (int j = lane; j < K; j += 32) {
-                acc += grow[j] * s_w[j];
-            }
-            for (int offset = 16; offset > 0; offset >>= 1) {
-                acc += __shfl_down_sync(0xffffffffu, acc, offset);
-            }
-            if (lane == 0) {
-                double gii = grow[i];
-                if (gii > 1e-30) {
-                    double wi = s_w[i] + (c[i] - acc) / gii;
-                    s_w[i] = (wi > 0.0) ? wi : 0.0;
-                }
-            }
-            __syncwarp();
-        }
-    }
-
-    double* out_row = w_out + ((size_t)warp_id) * K;
-    for (int i = lane; i < K; i += 32) {
-        out_row[i] = s_w[i];
-    }
 }
 """
 
@@ -379,22 +260,10 @@ def _get_cupy_pv_kernel() -> Any:
 
         mod = cp.RawModule(code=_CUPY_PV_KERNEL_SRC)
         _CUPY_KERNELS["pv"] = mod.get_function("pseudovoigt_comb_batch_f64")
-        _CUPY_KERNELS["fista"] = mod.get_function("batched_fista_gram_shared_f64")
-        _CUPY_KERNELS["pgs"] = mod.get_function("batched_pgs_gram_warp_f64")
         return _CUPY_KERNELS["pv"]
 
 
-def _get_cupy_fista_kernel() -> Any:
-    _get_cupy_pv_kernel()
-    return _CUPY_KERNELS["fista"]
-
-
-def _get_cupy_pgs_kernel() -> Any:
-    _get_cupy_pv_kernel()
-    return _CUPY_KERNELS["pgs"]
-
-
-def _get_opencl_runtime(target: Tuple[int, int]) -> Tuple[Any, Any, Dict[str, Any]]:
+def _get_opencl_runtime(target: Tuple[int, int]) -> Tuple[Any, Any, Dict[str, Any], threading.RLock]:
     with _LOCK:
         if target in _OPENCL_RUNTIMES:
             return _OPENCL_RUNTIMES[target]
@@ -412,8 +281,9 @@ def _get_opencl_runtime(target: Tuple[int, int]) -> Tuple[Any, Any, Dict[str, An
             "pv": cl.Kernel(prg, "pseudovoigt_comb_batch_f64"),
             "gram": cl.Kernel(prg, "gram_and_rhs_f64"),
         }
-        _OPENCL_RUNTIMES[target] = (ctx, queue, krns)
-        return ctx, queue, krns
+        op_lock = threading.RLock()
+        _OPENCL_RUNTIMES[target] = (ctx, queue, krns, op_lock)
+        return ctx, queue, krns, op_lock
 
 
 def _probe_cupy() -> Optional[GPUDeviceInfo]:
@@ -469,11 +339,12 @@ def _probe_opencl() -> Optional[GPUDeviceInfo]:
         if selected is None:
             return None
         p_idx, d_idx, plat, dev = selected
-        ctx, queue, _krns = _get_opencl_runtime((p_idx, d_idx))
+        ctx, queue, _krns, op_lock = _get_opencl_runtime((p_idx, d_idx))
         arr = np.array([1.0, 2.0], dtype=np.float64)
-        buf = cl.Buffer(ctx, cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR, hostbuf=arr)
-        out = np.empty_like(arr)
-        cl.enqueue_copy(queue, out, buf).wait()
+        with op_lock:
+            buf = cl.Buffer(ctx, cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR, hostbuf=arr)
+            out = np.empty_like(arr)
+            cl.enqueue_copy(queue, out, buf).wait()
         total_b = int(getattr(dev, "global_mem_size", 0) or 0)
         return GPUDeviceInfo(
             backend="opencl",
@@ -602,6 +473,7 @@ def peak_design_matrix_batch_gpu(
     device: Optional[str] = "auto",
 ) -> np.ndarray:
     """Evaluate PseudoVoigt comb basis `(B, M, P)` across `B` shared `$hwhm` values in float64."""
+    normalize_device_request(device)
     x_arr = np.ascontiguousarray(x, dtype=np.float64).reshape(-1)
     c_arr = np.ascontiguousarray(centers, dtype=np.float64).reshape(-1)
     h_arr = np.ascontiguousarray(hwhms, dtype=np.float64).reshape(-1)
@@ -651,29 +523,32 @@ def peak_design_matrix_batch_gpu(
                 import pyopencl as cl
 
                 assert info.opencl_target is not None
-                ctx, queue, krns = _get_opencl_runtime(info.opencl_target)
+                ctx, queue, krns, op_lock = _get_opencl_runtime(info.opencl_target)
                 mf = cl.mem_flags
-                x_b = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=x_arr)
-                c_b = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=c_arr)
-                h_b = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=h_sub)
                 sub_out = np.empty((step, m_pts, p_cnt), dtype=np.float64)
-                o_b = cl.Buffer(ctx, mf.WRITE_ONLY, sub_out.nbytes)
-                krns["pv"](
-                    queue,
-                    (total,),
-                    None,
-                    x_b,
-                    c_b,
-                    h_b,
-                    o_b,
-                    np.int32(step),
-                    np.int32(m_pts),
-                    np.int32(p_cnt),
-                    np.float64(eta),
-                )
-                cl.enqueue_copy(queue, sub_out, o_b).wait()
+                with op_lock:
+                    x_b = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=x_arr)
+                    c_b = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=c_arr)
+                    h_b = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=h_sub)
+                    o_b = cl.Buffer(ctx, mf.WRITE_ONLY, sub_out.nbytes)
+                    krns["pv"](
+                        queue,
+                        (total,),
+                        None,
+                        x_b,
+                        c_b,
+                        h_b,
+                        o_b,
+                        np.int32(step),
+                        np.int32(m_pts),
+                        np.int32(p_cnt),
+                        np.float64(eta),
+                    )
+                    cl.enqueue_copy(queue, sub_out, o_b).wait()
                 out[cursor : cursor + step] = sub_out
             cursor += step
+        except _DOMAIN_ERRORS:
+            raise
         except Exception as exc:
             if _is_oom_error(exc) and step > 1:
                 clear_gpu_cache()
@@ -709,46 +584,13 @@ def peak_design_matrix_gpu(
 # GPU Projected-Gradient Warm-Start + Active-Set KKT NNLS Solver (float64)
 # ---------------------------------------------------------------------------
 
-def _fista_nnls_from_gram_cupy(G_d: Any, c_d: Any, max_iter: int, tol: float) -> Any:
-    import cupy as cp
-
-    k = int(G_d.shape[0])
-    if k <= 1024:
-        krn = _get_cupy_pgs_kernel()
-        w_out = cp.empty((1, k), dtype=cp.float64)
-        g_contig = cp.ascontiguousarray(G_d[None, :, :], dtype=cp.float64)
-        c_contig = cp.ascontiguousarray(c_d[None, :], dtype=cp.float64)
-        krn((1,), (128,), (g_contig, c_contig, w_out, np.int32(1), np.int32(k), np.int32(max_iter)))
-        return w_out[0]
-
-    v = cp.ones((k,), dtype=cp.float64) / math.sqrt(max(1, k))
-    for _ in range(8):
-        gv = G_d @ v
-        nrm = cp.maximum(cp.linalg.norm(gv), 1e-30)
-        v = gv / nrm
-    lip = cp.dot(v, G_d @ v) * 1.02
-    inv_l = cp.where(lip > 0.0, 1.0 / cp.maximum(lip, 1e-30), 0.0)
-    w = cp.zeros((k,), dtype=cp.float64)
-    z = w.copy()
-    t = cp.asarray(1.0, dtype=cp.float64)
-    for _ in range(max_iter):
-        grad = G_d @ z - c_d
-        w_next = cp.maximum(z - inv_l * grad, 0.0)
-        dw = w_next - w
-        restart = cp.dot(z - w_next, dw) > 0.0
-        t_next = 0.5 * (1.0 + cp.sqrt(1.0 + 4.0 * t * t))
-        z_cand = w_next + ((t - 1.0) / t_next) * dw
-        z = cp.where(restart, w_next, z_cand)
-        t = cp.where(restart, 1.0, t_next)
-        w = w_next
-    return w
-
-
 def _fista_nnls_from_gram_numpy(G: np.ndarray, c: np.ndarray, max_iter: int, tol: float) -> np.ndarray:
     k = G.shape[0]
+    if k == 0:
+        return np.zeros((0,), dtype=np.float64)
     w = np.zeros((k,), dtype=np.float64)
     diag = np.diag(G)
-    c_inf = max(1.0, float(np.max(np.abs(c)))) if k else 1.0
+    c_inf = max(1.0, float(np.max(np.abs(c))))
     stop_tol = tol * c_inf
     for it in range(max_iter):
         for i in range(k):
@@ -777,7 +619,9 @@ def _active_set_kkt_polish(
 ) -> Tuple[np.ndarray, float]:
     """Warm-started Lawson-Hanson Householder-QR KKT active-set refinement in float64."""
     k = A.shape[1]
-    c_scale = max(1.0, float(np.max(np.abs(c)))) if k > 0 else 1.0
+    if k == 0:
+        return np.zeros((0,), dtype=np.float64), float(np.linalg.norm(y))
+    c_scale = max(1.0, float(np.max(np.abs(c))))
     kkt_tol = tol * c_scale
 
     w = np.maximum(np.asarray(w_init, dtype=np.float64).copy(), 0.0)
@@ -919,6 +763,7 @@ def solve_nnls_gpu(
     tol: float = 1e-14,
 ) -> Tuple[np.ndarray, float]:
     """Solve `min_{w >= 0} || design @ w - y ||_2` in float64 via GPU augmented thin-QR + exact KKT NNLS."""
+    normalize_device_request(device)
     A = np.ascontiguousarray(design, dtype=np.float64)
     yv = np.ascontiguousarray(y, dtype=np.float64).reshape(-1)
     if A.ndim != 2:
@@ -926,6 +771,8 @@ def solve_nnls_gpu(
     m_pts, k_cols = A.shape
     if yv.size != m_pts:
         raise ValueError("design rows and y length must match.")
+    if not (np.all(np.isfinite(A)) and np.all(np.isfinite(yv))):
+        raise ValueError("design and y must contain only finite values.")
     if k_cols == 0 or m_pts == 0:
         return np.zeros((k_cols,), dtype=np.float64), float(np.linalg.norm(yv))
 
@@ -956,27 +803,28 @@ def solve_nnls_gpu(
             import pyopencl as cl
 
             assert info.opencl_target is not None
-            ctx, queue, krns = _get_opencl_runtime(info.opencl_target)
+            ctx, queue, krns, op_lock = _get_opencl_runtime(info.opencl_target)
             mf = cl.mem_flags
-            A_b = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=A)
-            y_b = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=yv)
             G = np.empty((k_cols, k_cols), dtype=np.float64)
             c = np.empty((k_cols,), dtype=np.float64)
-            G_b = cl.Buffer(ctx, mf.WRITE_ONLY, G.nbytes)
-            c_b = cl.Buffer(ctx, mf.WRITE_ONLY, c.nbytes)
-            krns["gram"](
-                queue,
-                (k_cols * k_cols,),
-                None,
-                A_b,
-                y_b,
-                G_b,
-                c_b,
-                np.int32(m_pts),
-                np.int32(k_cols),
-            )
-            cl.enqueue_copy(queue, G, G_b)
-            cl.enqueue_copy(queue, c, c_b).wait()
+            with op_lock:
+                A_b = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=A)
+                y_b = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=yv)
+                G_b = cl.Buffer(ctx, mf.WRITE_ONLY, G.nbytes)
+                c_b = cl.Buffer(ctx, mf.WRITE_ONLY, c.nbytes)
+                krns["gram"](
+                    queue,
+                    (k_cols * k_cols,),
+                    None,
+                    A_b,
+                    y_b,
+                    G_b,
+                    c_b,
+                    np.int32(m_pts),
+                    np.int32(k_cols),
+                )
+                cl.enqueue_copy(queue, G, G_b)
+                cl.enqueue_copy(queue, c, c_b).wait()
             if m_pts >= k_cols + 1:
                 r_aug = _scipy_qr(np.column_stack([A, yv]), mode="r", check_finite=False)[0]
                 r_mat = np.ascontiguousarray(r_aug[:k_cols, :k_cols], dtype=np.float64)
@@ -990,6 +838,8 @@ def solve_nnls_gpu(
             return _active_set_kkt_polish(A, yv, G, c, w_init, tol=tol)
 
         return _scipy_nnls(A, yv)
+    except _DOMAIN_ERRORS:
+        raise
     except Exception:
         return _scipy_nnls(A, yv)
 
@@ -997,55 +847,6 @@ def solve_nnls_gpu(
 # ---------------------------------------------------------------------------
 # Batched $hwhm Grid + Golden-Section Search (GPU 3D Tensor Evaluation)
 # ---------------------------------------------------------------------------
-
-def _batched_fista_wssr_cupy(
-    A_bmk_d: Any,
-    y_d: Any,
-    pgd_iters: int = 350,
-) -> Tuple[Any, np.ndarray]:
-    import cupy as cp
-
-    b_cnt, _m_pts, k_cols = A_bmk_d.shape
-    A_t = cp.transpose(A_bmk_d, (0, 2, 1))
-    G_d = cp.ascontiguousarray(cp.matmul(A_t, A_bmk_d), dtype=cp.float64)  # (B, K, K)
-    c_d = cp.ascontiguousarray(cp.matmul(A_t, y_d[None, :, None])[..., 0], dtype=cp.float64)  # (B, K)
-
-    if k_cols <= 1024:
-        krn = _get_cupy_pgs_kernel()
-        w = cp.empty((b_cnt, k_cols), dtype=cp.float64)
-        warps_per_block = 4
-        blocks = (b_cnt + warps_per_block - 1) // warps_per_block
-        krn(
-            (blocks,),
-            (warps_per_block * 32,),
-            (G_d, c_d, w, np.int32(b_cnt), np.int32(k_cols), np.int32(pgd_iters)),
-        )
-    else:
-        v = cp.ones((b_cnt, k_cols, 1), dtype=cp.float64) / math.sqrt(max(1, k_cols))
-        for _ in range(8):
-            gv = cp.matmul(G_d, v)
-            nrm = cp.maximum(cp.linalg.norm(gv, axis=1, keepdims=True), 1e-30)
-            v = gv / nrm
-        lip = cp.matmul(cp.transpose(v, (0, 2, 1)), cp.matmul(G_d, v))[:, 0, 0] * 1.03
-        inv_l = cp.where(lip > 0.0, 1.0 / cp.maximum(lip, 1e-30), 0.0)[:, None]
-        w = cp.zeros((b_cnt, k_cols), dtype=cp.float64)
-        z = w.copy()
-        t = cp.ones((b_cnt, 1), dtype=cp.float64)
-        for _ in range(pgd_iters):
-            grad = cp.matmul(G_d, z[:, :, None])[:, :, 0] - c_d
-            w_next = cp.maximum(z - inv_l * grad, 0.0)
-            dw = w_next - w
-            restart = cp.sum((z - w_next) * dw, axis=1, keepdims=True) > 0.0
-            t_next = 0.5 * (1.0 + cp.sqrt(1.0 + 4.0 * t * t))
-            z_cand = w_next + ((t - 1.0) / t_next) * dw
-            z = cp.where(restart, w_next, z_cand)
-            t = cp.where(restart, 1.0, t_next)
-            w = w_next
-
-    pred = cp.matmul(A_bmk_d, w[:, :, None])[:, :, 0]  # (B, M)
-    diff = y_d[None, :] - pred
-    wssrs = cp.sum(diff * diff, axis=1)
-    return w, cp.asnumpy(wssrs)
 
 
 @dataclass(frozen=True)
@@ -1076,28 +877,55 @@ def search_shared_hwhm_nnls(
     device: Optional[str] = "auto",
 ) -> SharedHwhmSearchResult:
     """Find optimal shared `$hwhm` via batched GPU grid evaluation + golden-section NNLS polish."""
+    normalize_device_request(device)
     x_arr = np.ascontiguousarray(x, dtype=np.float64).reshape(-1)
     y_arr = np.ascontiguousarray(y, dtype=np.float64).reshape(-1)
     c_arr = np.ascontiguousarray(centers, dtype=np.float64).reshape(-1)
+    if x_arr.size == 0 or y_arr.size != x_arr.size:
+        raise ValueError("x and y must be non-empty 1-D arrays of equal length.")
+    if c_arr.size == 0:
+        raise ValueError("At least one peak center is required.")
+    if not (np.all(np.isfinite(x_arr)) and np.all(np.isfinite(y_arr)) and np.all(np.isfinite(c_arr))):
+        raise ValueError("x, y, and centers must contain only finite values.")
+    eta = float(shape)
+    if eta < 0.0 or eta > 1.0 or not math.isfinite(eta):
+        raise ValueError("shape must be in [0, 1].")
     lo = float(hwhm_min)
     hi = float(hwhm_max)
     if lo <= 0.0 or hi <= lo or not (math.isfinite(lo) and math.isfinite(hi)):
         raise ValueError("Require 0 < hwhm_min < hwhm_max for shared hwhm search.")
+    if isinstance(golden_iters, bool) or int(golden_iters) < 0:
+        raise ValueError("golden_iters must be a non-negative integer.")
 
-    use_weights = sigma is not None and np.all(np.asarray(sigma, dtype=np.float64) > 0.0)
-    inv_sig = (1.0 / np.asarray(sigma, dtype=np.float64).reshape(-1)) if use_weights else None
+    inv_sig: Optional[np.ndarray] = None
+    if sigma is not None:
+        sig_arr = np.asarray(sigma, dtype=np.float64).reshape(-1)
+        if sig_arr.size != x_arr.size:
+            raise ValueError("sigma length must match x and y.")
+        if np.all(np.isfinite(sig_arr) & (sig_arr > 0.0)):
+            inv_sig = 1.0 / sig_arr
     y_w = (y_arr * inv_sig) if inv_sig is not None else y_arr
     bkg_w = None
     if bkg_columns is not None:
         bkg_arr = np.ascontiguousarray(bkg_columns, dtype=np.float64)
+        if bkg_arr.ndim != 2 or bkg_arr.shape[0] != x_arr.size:
+            raise ValueError("bkg_columns must be a 2-D array matching len(x).")
+        if not np.all(np.isfinite(bkg_arr)):
+            raise ValueError("bkg_columns must contain only finite values.")
         bkg_w = (bkg_arr * inv_sig[:, None]) if inv_sig is not None else bkg_arr
 
     n_grid = max(5, int(n_grid))
     grid_hwhms = np.geomspace(lo, hi, n_grid).astype(np.float64)
     info = get_gpu_backend(device)
 
+    def _build_design_cpu_single(hw: float) -> np.ndarray:
+        pk = _pv_basis_cpu_batch(x_arr, c_arr, np.array([hw], dtype=np.float64), eta)[0]
+        if inv_sig is not None:
+            pk = pk * inv_sig[:, None]
+        return pk if bkg_w is None else np.column_stack([pk, bkg_w])
+
     def _build_design_single(hw: float) -> np.ndarray:
-        pk = peak_design_matrix_gpu(x_arr, c_arr, hwhm=hw, shape=shape, device=device)
+        pk = peak_design_matrix_gpu(x_arr, c_arr, hwhm=hw, shape=eta, device=device)
         if inv_sig is not None:
             pk = pk * inv_sig[:, None]
         return pk if bkg_w is None else np.column_stack([pk, bkg_w])
@@ -1138,7 +966,7 @@ def search_shared_hwhm_nnls(
                         pv_krn(
                             (blocks,),
                             (threads,),
-                            (x_d, c_d, h_d, pv_d, np.int32(step), np.int32(m_pts), np.int32(p_cnt), np.float64(shape)),
+                            (x_d, c_d, h_d, pv_d, np.int32(step), np.int32(m_pts), np.int32(p_cnt), np.float64(eta)),
                         )
                         if inv_d is not None:
                             pv_d = pv_d * inv_d[None, :, None]
@@ -1164,7 +992,7 @@ def search_shared_hwhm_nnls(
                     perp = abs(float(r_aug[k_cols, k_cols]))
                     diag_r = np.abs(np.diag(r_mat))
                     if diag_r.size < k_cols or np.any(diag_r <= 1e-12 * max(1.0, float(np.max(diag_r)))):
-                        des = _build_design_single(float(cand_hwhms[ci]))
+                        des = _build_design_cpu_single(float(cand_hwhms[ci]))
                         cf, rn = _scipy_nnls(des, y_w)
                         return cf, float(rn * rn)
                     cf, r_tri = _scipy_nnls(r_mat, z_vec)
@@ -1179,10 +1007,12 @@ def search_shared_hwhm_nnls(
                 coeffs = [item[0] for item in solved]
                 wssrs = np.array([item[1] for item in solved], dtype=np.float64)
                 return coeffs, wssrs
+            except _DOMAIN_ERRORS:
+                raise
             except Exception:
                 pass
 
-        pv_all = peak_design_matrix_batch_gpu(x_arr, c_arr, cand_hwhms, shape=shape, device=device)
+        pv_all = peak_design_matrix_batch_gpu(x_arr, c_arr, cand_hwhms, shape=eta, device=device)
         coeffs_fb: List[np.ndarray] = []
         wssrs_fb = np.empty(n_c, dtype=np.float64)
         for idx in range(n_c):
@@ -1204,7 +1034,7 @@ def search_shared_hwhm_nnls(
     left = float(grid_hwhms[max(0, best_idx - 1)])
     right = float(grid_hwhms[min(n_grid - 1, best_idx + 1)])
 
-    # Phase 2: Batched GPU multi-grid zoom (2 parallel zoom passes -> >250x narrower than coarse grid)
+    # Phase 2: Batched GPU multi-grid zoom (or golden-section refinement on CPU/OpenCL)
     if info.backend == "cupy" and right > left * (1.0 + 1e-9) and golden_iters > 0:
         for _zoom in range(2):
             if abs(right - left) <= 1e-7 * max(1.0, best_hwhm):
@@ -1218,55 +1048,38 @@ def search_shared_hwhm_nnls(
                 best_wssr = float(z_wssrs[z_idx])
             left = float(zoom_grid[max(0, z_idx - 1)])
             right = float(zoom_grid[min(zoom_grid.size - 1, z_idx + 1)])
-    else:
-        top_indices = np.argsort(grid_wssrs)[: min(3, n_grid)]
-        best_idx = int(top_indices[0])
-        best_coeff, best_wssr = _eval_exact(float(grid_hwhms[best_idx]))
-        grid_wssrs[best_idx] = best_wssr
-        for cand_idx in top_indices[1:]:
-            ci = int(cand_idx)
-            c_cand, w_cand = _eval_exact(float(grid_hwhms[ci]))
-            grid_wssrs[ci] = w_cand
-            if w_cand < best_wssr:
-                best_idx = ci
-                best_coeff = c_cand
-                best_wssr = w_cand
-        left = float(grid_hwhms[max(0, best_idx - 1)])
-        right = float(grid_hwhms[min(n_grid - 1, best_idx + 1)])
-        best_hwhm = float(grid_hwhms[best_idx])
+    elif right > left * (1.0 + 1e-9) and golden_iters > 0:
+        inv_phi = (math.sqrt(5.0) - 1.0) / 2.0
+        inv_phi2 = (3.0 - math.sqrt(5.0)) / 2.0
+        span = right - left
+        x1 = left + inv_phi2 * span
+        x2 = left + inv_phi * span
+        c1, f1 = _eval_exact(x1)
+        c2, f2 = _eval_exact(x2)
+        if f1 < best_wssr:
+            best_hwhm, best_coeff, best_wssr = x1, c1, f1
+        if f2 < best_wssr:
+            best_hwhm, best_coeff, best_wssr = x2, c2, f2
 
-        if right > left * (1.0 + 1e-9) and golden_iters > 0:
-            inv_phi = (math.sqrt(5.0) - 1.0) / 2.0
-            inv_phi2 = (3.0 - math.sqrt(5.0)) / 2.0
-            span = right - left
-            x1 = left + inv_phi2 * span
-            x2 = left + inv_phi * span
-            c1, f1 = _eval_exact(x1)
-            c2, f2 = _eval_exact(x2)
-            if f1 < best_wssr:
-                best_hwhm, best_coeff, best_wssr = x1, c1, f1
-            if f2 < best_wssr:
-                best_hwhm, best_coeff, best_wssr = x2, c2, f2
-
-            for _ in range(int(golden_iters)):
-                if abs(right - left) <= 1e-7 * max(1.0, best_hwhm):
-                    break
-                if f1 < f2:
-                    right = x2
-                    x2, c2, f2 = x1, c1, f1
-                    span = right - left
-                    x1 = left + inv_phi2 * span
-                    c1, f1 = _eval_exact(x1)
-                    if f1 < best_wssr:
-                        best_hwhm, best_coeff, best_wssr = x1, c1, f1
-                else:
-                    left = x1
-                    x1, c1, f1 = x2, c2, f2
-                    span = right - left
-                    x2 = left + inv_phi * span
-                    c2, f2 = _eval_exact(x2)
-                    if f2 < best_wssr:
-                        best_hwhm, best_coeff, best_wssr = x2, c2, f2
+        for _ in range(int(golden_iters)):
+            if abs(right - left) <= 1e-7 * max(1.0, best_hwhm):
+                break
+            if f1 < f2:
+                right = x2
+                x2, c2, f2 = x1, c1, f1
+                span = right - left
+                x1 = left + inv_phi2 * span
+                c1, f1 = _eval_exact(x1)
+                if f1 < best_wssr:
+                    best_hwhm, best_coeff, best_wssr = x1, c1, f1
+            else:
+                left = x1
+                x1, c1, f1 = x2, c2, f2
+                span = right - left
+                x2 = left + inv_phi * span
+                c2, f2 = _eval_exact(x2)
+                if f2 < best_wssr:
+                    best_hwhm, best_coeff, best_wssr = x2, c2, f2
 
     return SharedHwhmSearchResult(
         best_hwhm=float(best_hwhm),

@@ -5,7 +5,12 @@ from __future__ import annotations
 import numpy as np
 
 from .analysis import components_from_arrays, r_metrics, slice_window
-from .gpu import SharedHwhmSearchResult, search_shared_hwhm_nnls, solve_nnls_gpu
+from .gpu import (
+    SharedHwhmSearchResult,
+    normalize_device_request,
+    search_shared_hwhm_nnls,
+    solve_nnls_gpu,
+)
 from .kernel import background_columns, peak_design_matrix
 from .limits import MAX_COND_ELEMENTS, MAX_PREVIEW_POINTS
 from .models import FitResult, PeakSeed, Session, Spectrum
@@ -15,6 +20,19 @@ from .qc import build_qc
 
 def _background_kind(session: Session) -> str:
     return session.background.value if hasattr(session.background, "value") else str(session.background)
+
+
+def _assemble_design_matrix(peak_g: np.ndarray, bkg_g: np.ndarray | None) -> tuple[np.ndarray, int]:
+    if bkg_g is None:
+        return peak_g, 0
+    return np.column_stack([peak_g, bkg_g]), int(bkg_g.shape[1])
+
+
+def _safe_analyze_components(components: list, session: Session):
+    has_live = any(item.area_frac > 0.0 and item.d_a not in (None, 0.0) for item in components)
+    if not has_live:
+        return None
+    return analyze_components(components, session)
 
 
 def _downsample(x: np.ndarray, y: np.ndarray, sigma: np.ndarray | None) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
@@ -34,11 +52,14 @@ def nnls_preview(
     refine_hwhm: bool = False,
     downsample: bool = True,
 ) -> FitResult:
+    normalize_device_request(device)
     used_seeds = seeds if seeds is not None else list(session.peaks)
     if not used_seeds:
         raise ValueError("No peak seeds. Run seeding first.")
     xmin, xmax = session.window(spectrum)
     x, y, sigma = slice_window(spectrum, xmin, xmax)
+    if x.size == 0:
+        raise ValueError("No spectrum points fall within the fit window.")
     if downsample:
         x, y, sigma = _downsample(x, y, sigma)
     centers = np.array([seed.center for seed in used_seeds], dtype=float)
@@ -62,20 +83,10 @@ def nnls_preview(
         used_hwhm = search_res.best_hwhm
         coeff = search_res.coefficients
         peak_g = peak_design_matrix(x, centers, hwhm=used_hwhm, shape=session.shape, device=device)
-        if bkg_g is None:
-            design = peak_g
-            n_bkg = 0
-        else:
-            design = np.column_stack([peak_g, bkg_g])
-            n_bkg = bkg_g.shape[1]
+        design, n_bkg = _assemble_design_matrix(peak_g, bkg_g)
     else:
         peak_g = peak_design_matrix(x, centers, hwhm=used_hwhm, shape=session.shape, device=device)
-        if bkg_g is None:
-            design = peak_g
-            n_bkg = 0
-        else:
-            design = np.column_stack([peak_g, bkg_g])
-            n_bkg = bkg_g.shape[1]
+        design, n_bkg = _assemble_design_matrix(peak_g, bkg_g)
         coeff, _residual = solve_nnls_gpu(design, y, device=device)
 
     used_fwhm = 2.0 * used_hwhm
@@ -111,7 +122,7 @@ def nnls_preview(
         qc=qc,
         fitter="preview_nnls",
         session=session,
-        mechanics=analyze_components(components, session),
+        mechanics=_safe_analyze_components(components, session),
     )
 
 
@@ -127,11 +138,14 @@ def refine_shared_hwhm_nnls(
     device: str = "auto",
 ) -> tuple[FitResult, SharedHwhmSearchResult]:
     """Optimize shared `$hwhm` on GPU via batched grid + golden-section NNLS and return `(FitResult, SearchResult)`."""
+    normalize_device_request(device)
     used_seeds = seeds if seeds is not None else list(session.peaks)
     if not used_seeds:
         raise ValueError("No peak seeds. Run seeding first.")
     xmin, xmax = session.window(spectrum)
     x, y, sigma = slice_window(spectrum, xmin, xmax)
+    if x.size == 0:
+        raise ValueError("No spectrum points fall within the fit window.")
     centers = np.array([seed.center for seed in used_seeds], dtype=float)
     bkg_g = background_columns(x, _background_kind(session), x_mid=0.5 * (xmin + xmax))
     lo = max(session.hwhm * 0.25, 1e-8) if hwhm_min is None else float(hwhm_min)

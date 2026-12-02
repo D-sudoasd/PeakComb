@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
+
 from .analysis import evaluate_model, r_metrics, slice_window
 from .fityk_runtime import (
     FitykRuntimeError,
@@ -13,10 +15,10 @@ from .fityk_runtime import (
     run_cfityk,
 )
 from .io import write_xy
+from .kernel import background_columns
 from .lua import render_fit_lua
 from .models import FitMode, FitResult, PeakSeed, Session, Spectrum
-from .preview import nnls_preview
-from .mechanics import analyze_components
+from .preview import _background_kind, _safe_analyze_components, nnls_preview
 from .qc import build_qc
 from .seed import seed_peaks
 
@@ -38,6 +40,28 @@ def ensure_seeds(session: Session, spectrum: Spectrum) -> list[PeakSeed]:
 def preview_fit(session: Session, spectrum: Spectrum, *, device: str = "auto") -> FitResult:
     seeds = ensure_seeds(session, spectrum)
     return nnls_preview(session, spectrum, seeds, device=device)
+
+
+def _align_background(
+    x_full: np.ndarray,
+    preview_x: np.ndarray,
+    preview_bkg: np.ndarray,
+    *,
+    kind: str,
+    x_mid: float,
+) -> np.ndarray:
+    """Align a possibly downsampled NNLS preview background to the full fit x grid."""
+    if preview_bkg.shape == x_full.shape:
+        return preview_bkg
+    if kind in {"none", None}:
+        return np.zeros_like(x_full, dtype=float)
+    cols_prev = background_columns(preview_x, kind, x_mid=x_mid)
+    cols_full = background_columns(x_full, kind, x_mid=x_mid)
+    if cols_prev is not None and cols_full is not None and preview_x.size >= cols_prev.shape[1]:
+        coeff, *_ = np.linalg.lstsq(cols_prev, preview_bkg, rcond=None)
+        return cols_full @ coeff
+    order = np.argsort(preview_x)
+    return np.interp(x_full, preview_x[order], preview_bkg[order])
 
 
 def _should_try_fityk(session: Session, seeds: list[PeakSeed], cfityk_path: str | None) -> bool:
@@ -116,18 +140,22 @@ def official_fit(
             for item in components
         ]
         heights = [item.height for item in components]
+        aligned_bkg = _align_background(
+            x,
+            preview.x,
+            preview.y_bkg,
+            kind=_background_kind(session),
+            x_mid=0.5 * (xmin + xmax),
+        )
         y_bkg, y_fit, peak_curves = evaluate_model(
             x,
             rebuilt_seeds,
             heights,
             hwhm=components[0].hwhm if components else session.hwhm,
             shape=components[0].shape if components else session.shape,
-            background=preview.y_bkg,
+            background=aligned_bkg,
             device=device,
         )
-        # Recompute background-free peak sum; keep NNLS background as the local baseline.
-        y_fit = peak_curves.sum(axis=0) + preview.y_bkg
-        y_bkg = preview.y_bkg
         metrics = r_metrics(y, y_fit, sigma)
         log_path = prefix.with_suffix(".log")
         log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
@@ -154,7 +182,7 @@ def official_fit(
             peaks_text=peaks_text,
             log_text=log_text,
             work_dir=work,
-            mechanics=analyze_components(components, session),
+            mechanics=_safe_analyze_components(components, session),
         )
     except (FitykRuntimeError, OSError, TimeoutError) as exc:
         fallback = preview

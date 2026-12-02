@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -9,8 +10,9 @@ from scipy.optimize import nnls as scipy_nnls
 
 from peakcomb import gpu as pc_gpu
 from peakcomb.kernel import background_columns, peak_design_matrix, peak_design_matrix_batch
+from peakcomb.lua import render_fit_lua
 from peakcomb.models import BackgroundKind, FitMode, PeakSeed, SeedMethod, Session, Spectrum
-from peakcomb.pipeline import official_fit
+from peakcomb.pipeline import _align_background, official_fit
 from peakcomb.preview import nnls_preview, refine_shared_hwhm_nnls
 
 
@@ -145,3 +147,184 @@ def test_batched_hwhm_search_and_gt30_distribution_comb_stay_on_nnls(tmp_path: P
     res_gpu = nnls_preview(session, spectrum, seeds, device="auto")
     res_cpu = nnls_preview(session, spectrum, seeds, device="cpu")
     np.testing.assert_allclose(res_gpu.y_fit, res_cpu.y_fit, rtol=1e-11, atol=1e-11)
+
+
+def test_opencl_platform_slot_indexing_and_synrad_env(monkeypatch):
+    pyopencl = pytest.importorskip("pyopencl")
+
+    @dataclass
+    class _TypedDev(_FakeDev):
+        type: int = 0
+
+    mixed_plat = _FakePlat(
+        "Mixed Platform",
+        [
+            _TypedDev("Host CPU", 0x1022, int(64 * 1024**3), 1, 16, type=int(pyopencl.device_type.CPU)),
+            _TypedDev(
+                "NVIDIA GeForce RTX 5060 Ti",
+                0x10DE,
+                int(16 * 1024**3),
+                0,
+                36,
+                type=int(pyopencl.device_type.GPU),
+            ),
+        ],
+    )
+    selected = pc_gpu.select_opencl_device([mixed_plat], require_fp64=True)
+    assert selected is not None
+    assert (selected[0], selected[1]) == (0, 1)
+
+    pc_gpu.clear_gpu_cache()
+    monkeypatch.delenv("PEAKCOMB_DEVICE", raising=False)
+    monkeypatch.delenv("PEAKCOMB_GPU", raising=False)
+    monkeypatch.setenv("SYNRAD_GPU", "0")
+    assert pc_gpu.get_gpu_backend("auto", refresh=True).backend == "cpu"
+
+    monkeypatch.setenv("PEAKCOMB_GPU", "1")
+    explicit = pc_gpu.get_gpu_backend("auto", refresh=True)
+    assert explicit.fallback_reason != "explicit_cpu"
+    monkeypatch.delenv("SYNRAD_GPU", raising=False)
+    monkeypatch.delenv("PEAKCOMB_GPU", raising=False)
+    pc_gpu.clear_gpu_cache()
+
+
+@pytest.mark.parametrize("device", ["auto", "cupy", "opencl", "cpu"])
+def test_adversarial_edge_cases_collinear_nnls_and_readonly_views(device: str):
+    info = pc_gpu.get_gpu_backend(device, refresh=True)
+    if device in ("cupy", "opencl") and info.backend != device:
+        pytest.skip(f"{device} backend unavailable on this host")
+
+    # Empty x & empty NNLS
+    empty_basis = peak_design_matrix(np.array([]), np.array([2.3]), hwhm=0.01, shape=0.5, device=device)
+    assert empty_basis.shape == (0, 1)
+    assert background_columns(np.array([]), "linear").shape == (0, 2)
+    c0, r0 = pc_gpu.solve_nnls_gpu(np.empty((0, 3)), np.empty((0,)), device=device)
+    assert c0.shape == (3,) and np.all(c0 == 0.0) and r0 == 0.0
+    c_zero_k, r_zero_k = pc_gpu.solve_nnls_gpu(np.empty((5, 0)), np.ones(5), device=device)
+    assert c_zero_k.shape == (0,) and np.isclose(r_zero_k, np.sqrt(5.0))
+
+    # 1-point, non-contiguous negative-stride, and read-only views
+    x_ro = np.linspace(2.2, 2.4, 81, dtype=np.float64)[::-1]
+    x_ro.flags.writeable = False
+    c_ro = np.array([2.30], dtype=np.float64)
+    c_ro.flags.writeable = False
+    b_ro = peak_design_matrix(x_ro, c_ro, hwhm=0.01, shape=0.4, device=device)
+    b_ref = peak_design_matrix(x_ro.copy(), c_ro.copy(), hwhm=0.01, shape=0.4, device="cpu")
+    np.testing.assert_allclose(b_ro, b_ref, rtol=1e-13, atol=1e-13)
+
+    b_1pt = peak_design_matrix(np.array([2.3]), np.array([2.3]), hwhm=0.01, shape=0.5, device=device)
+    np.testing.assert_allclose(b_1pt, [[1.0]], rtol=1e-13)
+
+    # Collinear / duplicate columns and underdetermined M < K NNLS (active-set cycling guard)
+    x_col = np.linspace(2.2, 2.4, 60, dtype=np.float64)
+    dup_centers = np.array([2.28, 2.28, 2.30, 2.32, 2.32, 2.35], dtype=np.float64)
+    A_dup = peak_design_matrix(x_col, dup_centers, hwhm=0.012, shape=0.5, device=device)
+    y_dup = A_dup @ np.array([10.0, 20.0, 5.0, 0.0, 35.0, 12.0])
+    w_ref, r_ref = scipy_nnls(A_dup, y_dup)
+    w_dev, r_dev = pc_gpu.solve_nnls_gpu(A_dup, y_dup, device=device)
+    np.testing.assert_allclose(r_dev, r_ref, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(A_dup @ w_dev, A_dup @ w_ref, rtol=1e-11, atol=1e-11)
+
+    A_under = peak_design_matrix(np.linspace(2.25, 2.35, 6), np.linspace(2.24, 2.36, 12), hwhm=0.01, shape=0.5, device=device)
+    y_under = np.array([5.0, 12.0, 40.0, 38.0, 14.0, 6.0], dtype=np.float64)
+    wu_ref, ru_ref = scipy_nnls(A_under, y_under)
+    wu_dev, ru_dev = pc_gpu.solve_nnls_gpu(A_under, y_under, device=device)
+    np.testing.assert_allclose(ru_dev, ru_ref, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(A_under @ wu_dev, A_under @ wu_ref, rtol=1e-11, atol=1e-11)
+
+    # 1-peak comb, all-zero, and all-negative intensity spectra stay well-behaved (no mechanics crash!)
+    for y_edge in (np.zeros_like(x_col), -25.0 * np.ones_like(x_col)):
+        spec = Spectrum(x=x_col, y=y_edge, axis="d_a")
+        sess = Session(
+            axis="d_a",
+            xmin=2.2,
+            xmax=2.4,
+            mode=FitMode.DOMAIN,
+            fwhm=0.015,
+            shape=0.5,
+            background=BackgroundKind.NONE,
+            n_peaks=1,
+            seed_method=SeedMethod.MANUAL,
+            peaks=[PeakSeed(center=2.3, height=1.0, label="P1")],
+        )
+        res = nnls_preview(sess, spec, device=device)
+        assert len(res.components) == 1
+        assert res.components[0].height == 0.0
+        assert res.mechanics is None
+        assert np.all(np.isfinite(res.y_fit))
+
+
+def test_validation_errors_not_swallowed_and_fityk_background_alignment(tmp_path: Path):
+    with pytest.raises(ValueError, match="Unsupported PeakComb device"):
+        pc_gpu.peak_design_matrix_batch_gpu(np.array([]), np.array([2.3]), np.array([0.01]), shape=0.5, device="bogus")
+    with pytest.raises(ValueError, match="Unsupported PeakComb device"):
+        pc_gpu.solve_nnls_gpu(np.empty((0, 0)), np.array([]), device="bogus")
+    with pytest.raises(ValueError, match="finite"):
+        pc_gpu.solve_nnls_gpu(np.array([[1.0, np.nan], [0.5, 1.0]]), np.array([1.0, 2.0]), device="auto")
+    with pytest.raises(ValueError, match="finite"):
+        pc_gpu.search_shared_hwhm_nnls(
+            np.linspace(2.2, 2.4, 20),
+            np.full(20, np.nan),
+            np.array([2.3]),
+            shape=0.5,
+            hwhm_min=0.005,
+            hwhm_max=0.02,
+            device="auto",
+        )
+    with pytest.raises(ValueError, match="No spectrum points"):
+        spec = Spectrum(x=np.linspace(1.0, 1.5, 20), y=np.ones(20), axis="d_a")
+        sess = Session(
+            axis="d_a",
+            xmin=2.0,
+            xmax=2.5,
+            peaks=[PeakSeed(center=2.25, height=1.0)],
+        )
+        nnls_preview(sess, spec, device="auto")
+
+    # Downsampled background alignment recovers exact polynomial on full grid (> MAX_PREVIEW_POINTS)
+    x_full = np.linspace(2.2, 2.4, 3600, dtype=np.float64)
+    x_mid = 2.3
+    true_bkg = 14.0 - 8.5 * (x_full - x_mid) + 32.0 * (x_full - x_mid) ** 2
+    x_sub = x_full[::2]
+    bkg_sub = true_bkg[::2]
+    aligned = _align_background(x_full, x_sub, bkg_sub, kind="quadratic", x_mid=x_mid)
+    np.testing.assert_allclose(aligned, true_bkg, rtol=1e-13, atol=1e-13)
+
+    # Verify official Fityk Lua contract keeps single shared $hwhm
+    seeds = [PeakSeed(center=2.28, height=50.0), PeakSeed(center=2.32, height=80.0)]
+    sess = Session(axis="d_a", xmin=2.2, xmax=2.4, mode=FitMode.DOMAIN, fwhm=0.012, peaks=seeds)
+    lua_txt = render_fit_lua(sess, seeds, input_xy=tmp_path / "in.xy", output_prefix=tmp_path / "fit", xmin=2.2, xmax=2.4)
+    assert "$hwhm =" in lua_txt
+    assert lua_txt.count("$hwhm, $shape)") == 2
+
+
+def test_multithreaded_gpu_opencl_and_cupy_concurrency():
+    x = np.linspace(2.20, 2.40, 400, dtype=np.float64)
+    centers = np.linspace(2.24, 2.36, 16, dtype=np.float64)
+    hwhms = np.array([0.005, 0.008, 0.012], dtype=np.float64)
+    true_w = np.linspace(10.0, 80.0, centers.size)
+    basis_ref = peak_design_matrix(x, centers, hwhm=0.008, shape=0.4, device="cpu")
+    y_base = basis_ref @ true_w + 5.0
+
+    backends = ["cpu"]
+    for cand in ("cupy", "opencl"):
+        if pc_gpu.get_gpu_backend(cand, refresh=True).backend == cand:
+            backends.append(cand)
+
+    for dev in backends:
+        def _worker(tid: int, backend_name: str = dev) -> None:
+            scale = 1.0 + 0.05 * tid
+            batch = peak_design_matrix_batch(x, centers, hwhms * (1.0 + 0.01 * tid), shape=0.4, device=backend_name)
+            batch_cpu = peak_design_matrix_batch(x, centers, hwhms * (1.0 + 0.01 * tid), shape=0.4, device="cpu")
+            np.testing.assert_allclose(batch, batch_cpu, rtol=1e-13, atol=1e-13)
+
+            A_t = batch[1]
+            y_t = y_base * scale
+            c_dev, r_dev = pc_gpu.solve_nnls_gpu(A_t, y_t, device=backend_name)
+            c_ref, r_ref = scipy_nnls(A_t, y_t)
+            np.testing.assert_allclose(r_dev, r_ref, rtol=1e-11, atol=1e-11)
+            np.testing.assert_allclose(c_dev, c_ref, rtol=1e-10, atol=1e-10)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for fut in [pool.submit(_worker, idx) for idx in range(16)]:
+                fut.result()

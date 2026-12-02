@@ -19,7 +19,7 @@ def test_nnls_recovers_five_equal_width_peaks():
         background=BackgroundKind.LINEAR,
         n_peaks=5,
         seed_method=SeedMethod.MANUAL,
-        peaks=[PeakSeed(center=float(c), height=float(h)) for c, h in zip(truth["centers"], truth["heights"])],
+        peaks=[PeakSeed(center=float(c), height=float(h)) for c, h in zip(truth["centers"], truth["heights"], strict=True)],
     )
     result = nnls_preview(session, spectrum)
     recovered = np.array([item.center for item in result.components])

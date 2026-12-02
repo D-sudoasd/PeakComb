@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Callable
 
 import matplotlib
-import matplotlib as mpl
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure

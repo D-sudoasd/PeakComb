@@ -80,7 +80,7 @@ def render_split(ax, ax_res, result: FitResult, options: ViewOptions | None = No
         if component.visible and component.area_frac >= opts.hide_frac
     ]
     kept.sort(key=lambda item: item[0].center)
-    for index, (component, curve) in enumerate(kept):
+    for index, (_component, curve) in enumerate(kept):
         color = PUBLICATION_PALETTE[index % len(PUBLICATION_PALETTE)]
         if opts.show_fill:
             ax.fill_between(x_fine, y_bkg, curve + y_bkg, color=color, alpha=opts.fill_alpha, linewidth=0, zorder=2)

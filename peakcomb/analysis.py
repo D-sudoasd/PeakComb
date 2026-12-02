@@ -6,7 +6,7 @@ import math
 
 import numpy as np
 
-from .kernel import peak_design_matrix, pseudo_voigt, pseudo_voigt_area
+from .kernel import peak_design_matrix, pseudo_voigt_area
 from .models import (
     AXIS_D_A,
     AXIS_Q_INV_A,
