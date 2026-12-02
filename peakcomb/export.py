@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 import yaml
 
@@ -63,7 +62,7 @@ def _curves_frame(result: FitResult) -> pd.DataFrame:
         "y_fit": result.y_fit,
         "residual": result.residual,
     }
-    for index, component in enumerate(result.components):
+    for index, _component in enumerate(result.components):
         data[f"peak_{index + 1:02d}"] = result.peak_curves[index]
     return pd.DataFrame(data)
 

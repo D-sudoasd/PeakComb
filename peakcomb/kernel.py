@@ -65,7 +65,7 @@ def background_columns(
     if kind in {"none", None}:
         return None
     xv = np.asarray(x, dtype=float)
-    mid = float(xv.mean()) if x_mid is None else float(x_mid)
+    mid = (0.0 if xv.size == 0 else float(xv.mean())) if x_mid is None else float(x_mid)
     dx = xv - mid
     if kind == "constant":
         return np.ones((xv.size, 1), dtype=float)
