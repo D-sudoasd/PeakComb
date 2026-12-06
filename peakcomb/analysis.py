@@ -77,18 +77,64 @@ def slice_window(spectrum: Spectrum, xmin: float, xmax: float) -> tuple[np.ndarr
 
 def half_max_fwhm(x: np.ndarray, y: np.ndarray) -> float:
     """Estimate FWHM of the strongest peak in a window from half-maximum width."""
-    if x.size < 5:
+    x_arr = np.asarray(x, dtype=float).reshape(-1)
+    y_arr = np.asarray(y, dtype=float).reshape(-1)
+    if x_arr.size != y_arr.size:
+        raise ValueError("x and y must have matching lengths.")
+    if x_arr.size < 5:
         raise ValueError("Need at least 5 points to estimate FWHM.")
-    baseline = float(np.nanmedian([y[0], y[-1]]))
-    net = np.asarray(y, dtype=float) - baseline
-    peak = float(np.nanmax(net))
+
+    finite = np.isfinite(x_arr) & np.isfinite(y_arr)
+    x_fin = x_arr[finite]
+    y_fin = y_arr[finite]
+    if x_fin.size < 3:
+        raise ValueError("No positive peak above the endpoint baseline.")
+
+    order = np.argsort(x_fin, kind="mergesort")
+    x_fin = x_fin[order]
+    y_fin = y_fin[order]
+
+    endpoints = [float(v) for v in (y_fin[0], y_fin[-1]) if math.isfinite(float(v))]
+    if endpoints:
+        baseline = float(np.median(endpoints))
+    else:
+        baseline = float(0.5 * (y_fin[0] + y_fin[-1]))
+
+    net = y_fin - baseline
+    peak = float(np.max(net))
     if not math.isfinite(peak) or peak <= 0.0:
         raise ValueError("No positive peak above the endpoint baseline.")
-    above = net >= 0.5 * peak
+
+    half_level = 0.5 * peak
+    above = net >= half_level
     if not np.any(above):
         raise ValueError("Cannot find half-maximum crossing.")
     idx = np.flatnonzero(above)
-    return float(x[idx[-1]] - x[idx[0]])
+
+    width = abs(float(x_fin[idx[-1]] - x_fin[idx[0]])) if idx[-1] > idx[0] else 0.0
+    if width <= 0.0:
+        k_left = int(idx[0])
+        k_right = int(idx[-1])
+        if k_left > 0 and net[k_left] > net[k_left - 1]:
+            frac_l = max(0.0, min(1.0, float((half_level - net[k_left - 1]) / (net[k_left] - net[k_left - 1]))))
+            x_left = float(x_fin[k_left - 1] + frac_l * (x_fin[k_left] - x_fin[k_left - 1]))
+        else:
+            x_left = float(x_fin[k_left])
+        if k_right + 1 < x_fin.size and net[k_right] > net[k_right + 1]:
+            frac_r = max(0.0, min(1.0, float((net[k_right] - half_level) / (net[k_right] - net[k_right + 1]))))
+            x_right = float(x_fin[k_right] + frac_r * (x_fin[k_right + 1] - x_fin[k_right]))
+        else:
+            x_right = float(x_fin[k_right])
+        width = abs(float(x_right - x_left))
+        if width <= 0.0:
+            diffs = np.abs(np.diff(x_fin))
+            pos_diffs = diffs[diffs > 0.0]
+            if pos_diffs.size > 0:
+                width = float(np.median(pos_diffs))
+
+    if not math.isfinite(width) or width <= 0.0:
+        raise ValueError("Cannot determine positive FWHM from peak points.")
+    return width
 
 
 def evaluate_model(

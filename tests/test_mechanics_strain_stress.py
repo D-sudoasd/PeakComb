@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from peakcomb.mechanics import analyze_components, hydrostatic_modulus_gpa
 from peakcomb.seed import symmetric_centers
@@ -65,3 +66,43 @@ def test_hydrostatic_stress_example_0p1_percent():
     assert abs(report.mean_strain - 0.001) < 1e-12
     assert abs(report.mean_stress_mpa - 1000.0 * modulus * 0.001) < 1e-6
     assert 230 < report.mean_stress_mpa < 240
+
+
+def test_incompressible_nu_0_5_raises_value_error_not_zero_division():
+    comps = _components([2.329 * 1.001, 2.329], [0.5, 0.5])
+    for bad_k in (None, 0.0):
+        session = Session(d0=2.329, d0_source="manual", e_gpa=80.0, nu=0.5, k_gpa=bad_k)
+        with pytest.raises(ValueError, match="0.5"):
+            analyze_components(comps, session)
+
+    session_with_k = Session(d0=2.329, d0_source="manual", e_gpa=80.0, nu=0.5, k_gpa=160.0)
+    report = analyze_components(comps, session_with_k)
+    assert report.k_gpa == 160.0
+    assert report.modulus_gpa == 480.0
+
+
+@pytest.mark.parametrize("bad_nu", [0.51, 0.6, 1.0, -1.01, -2.0, float("nan"), float("inf"), float("-inf")])
+def test_hydrostatic_modulus_rejects_out_of_domain_or_nonfinite_nu(bad_nu: float):
+    with pytest.raises(ValueError):
+        hydrostatic_modulus_gpa(80.0, bad_nu)
+
+    comps = _components([2.329 * 1.001, 2.329], [0.5, 0.5])
+    session = Session(d0=2.329, d0_source="manual", e_gpa=80.0, nu=bad_nu, k_gpa=None)
+    with pytest.raises(ValueError):
+        analyze_components(comps, session)
+
+
+@pytest.mark.parametrize("bad_k", [-10.0, -0.1, float("nan"), float("inf"), float("-inf")])
+def test_hydrostatic_modulus_rejects_negative_or_nonfinite_k_gpa(bad_k: float):
+    for nu_val in (0.33, 0.5):
+        with pytest.raises(ValueError):
+            hydrostatic_modulus_gpa(80.0, nu_val, bad_k)
+
+    comps = _components([2.329 * 1.001, 2.329], [0.5, 0.5])
+    session = Session(d0=2.329, d0_source="manual", e_gpa=80.0, nu=0.33, k_gpa=bad_k)
+    with pytest.raises(ValueError):
+        analyze_components(comps, session)
+
+
+def test_hydrostatic_modulus_allows_lower_bound_nu_minus_one():
+    np.testing.assert_allclose(hydrostatic_modulus_gpa(90.0, -1.0), 30.0, rtol=1e-12)

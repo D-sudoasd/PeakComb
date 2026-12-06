@@ -3,6 +3,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+import sys
 
 import numpy as np
 import pytest
@@ -188,6 +189,107 @@ def test_opencl_platform_slot_indexing_and_synrad_env(monkeypatch):
     pc_gpu.clear_gpu_cache()
 
 
+@pytest.mark.parametrize("token", ["0", "false", "off", "no"])
+def test_synrad_gpu_disable_tokens_and_clear_cache_without_importing_cupy(monkeypatch, token: str):
+    monkeypatch.delenv("PEAKCOMB_GPU", raising=False)
+    monkeypatch.delenv("PEAKCOMB_DEVICE", raising=False)
+    monkeypatch.setenv("SYNRAD_GPU", token)
+    pc_gpu.clear_gpu_cache()
+    assert pc_gpu.get_gpu_backend("auto", refresh=True).backend == "cpu"
+
+    monkeypatch.setenv("PEAKCOMB_DEVICE", "auto")
+    assert pc_gpu.get_gpu_backend(None, refresh=True).backend == "cpu"
+    assert pc_gpu.get_gpu_backend("auto", refresh=True).backend == "cpu"
+
+    saved_cupy = sys.modules.pop("cupy", None)
+    try:
+        pc_gpu.clear_gpu_cache()
+        assert "cupy" not in sys.modules
+    finally:
+        if saved_cupy is not None:
+            sys.modules["cupy"] = saved_cupy
+
+
+@pytest.mark.parametrize("explicit_dev", ["cupy", "cuda", "opencl", "cl"])
+def test_explicit_device_reraises_non_oom_runtime_errors(monkeypatch, explicit_dev: str):
+    norm = pc_gpu.normalize_device_request(explicit_dev)
+    fake_info = pc_gpu.GPUDeviceInfo(
+        backend=norm,
+        device_name="Mock Discrete GPU",
+        platform_name="Mock",
+        is_discrete=True,
+        supports_fp64=True,
+        free_bytes=4 * 1024**3,
+        total_bytes=4 * 1024**3,
+        opencl_target=(0, 0) if norm == "opencl" else None,
+        cupy_device_id=0 if norm == "cupy" else None,
+    )
+    monkeypatch.setattr(pc_gpu, "get_gpu_backend", lambda device="auto", refresh=False: fake_info)
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("synthetic kernel fault")
+
+    if norm == "cupy":
+        import cupy as cp
+
+        monkeypatch.setattr(pc_gpu, "_get_cupy_pv_kernel", _boom)
+        monkeypatch.setattr(cp.linalg, "qr", _boom)
+    else:
+        monkeypatch.setattr(pc_gpu, "_get_opencl_runtime", _boom)
+
+    x = np.linspace(2.2, 2.4, 32, dtype=np.float64)
+    centers = np.array([2.28, 2.32], dtype=np.float64)
+    hwhms = np.array([0.005, 0.008], dtype=np.float64)
+    with pytest.raises(RuntimeError, match="synthetic kernel fault"):
+        pc_gpu.peak_design_matrix_batch_gpu(x, centers, hwhms, shape=0.5, device=explicit_dev)
+
+    design = peak_design_matrix(x, centers, hwhm=0.005, shape=0.5, device="cpu")
+    y = design @ np.array([10.0, 20.0])
+    with pytest.raises(RuntimeError, match="synthetic kernel fault"):
+        pc_gpu.solve_nnls_gpu(design, y, device=explicit_dev)
+
+    if norm == "cupy":
+        with pytest.raises(RuntimeError, match="synthetic kernel fault"):
+            pc_gpu.search_shared_hwhm_nnls(
+                x, y, centers, shape=0.5, hwhm_min=0.003, hwhm_max=0.01, n_grid=5, golden_iters=0, device=explicit_dev
+            )
+
+
+@pytest.mark.parametrize("fallback_dev", ["auto", "gpu"])
+def test_auto_and_gpu_fallback_to_cpu_on_non_oom_runtime_errors(monkeypatch, fallback_dev: str):
+    fake_info = pc_gpu.GPUDeviceInfo(
+        backend="opencl",
+        device_name="Mock Discrete GPU",
+        platform_name="Mock",
+        is_discrete=True,
+        supports_fp64=True,
+        free_bytes=4 * 1024**3,
+        total_bytes=4 * 1024**3,
+        opencl_target=(0, 0),
+    )
+    monkeypatch.setattr(pc_gpu, "get_gpu_backend", lambda device="auto", refresh=False: fake_info)
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("transient runtime fault")
+
+    monkeypatch.setattr(pc_gpu, "_get_opencl_runtime", _boom)
+
+    x = np.linspace(2.2, 2.4, 32, dtype=np.float64)
+    centers = np.array([2.28, 2.32], dtype=np.float64)
+    hwhms = np.array([0.005, 0.008], dtype=np.float64)
+
+    batch_fb = pc_gpu.peak_design_matrix_batch_gpu(x, centers, hwhms, shape=0.5, device=fallback_dev)
+    batch_cpu = pc_gpu.peak_design_matrix_batch_gpu(x, centers, hwhms, shape=0.5, device="cpu")
+    np.testing.assert_allclose(batch_fb, batch_cpu, rtol=1e-13, atol=1e-13)
+
+    design = batch_cpu[0]
+    y = design @ np.array([10.0, 20.0])
+    coeff_fb, res_fb = pc_gpu.solve_nnls_gpu(design, y, device=fallback_dev)
+    coeff_ref, res_ref = scipy_nnls(design, y)
+    np.testing.assert_allclose(coeff_fb, coeff_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(res_fb, res_ref, rtol=1e-12, atol=1e-12)
+
+
 @pytest.mark.parametrize("device", ["auto", "cupy", "opencl", "cpu"])
 def test_adversarial_edge_cases_collinear_nnls_and_readonly_views(device: str):
     info = pc_gpu.get_gpu_backend(device, refresh=True)
@@ -328,3 +430,23 @@ def test_multithreaded_gpu_opencl_and_cupy_concurrency():
         with ThreadPoolExecutor(max_workers=8) as pool:
             for fut in [pool.submit(_worker, idx) for idx in range(16)]:
                 fut.result()
+
+
+@pytest.mark.parametrize("token", ["no", "disable", "disabled", "off", "false", "0", "cpu", "none"])
+def test_peakcomb_device_disable_tokens_override_peakcomb_gpu_flag(monkeypatch, token: str):
+    monkeypatch.delenv("SYNRAD_GPU", raising=False)
+    monkeypatch.setenv("PEAKCOMB_DEVICE", token)
+    for gpu_flag in ("", "1"):
+        if gpu_flag:
+            monkeypatch.setenv("PEAKCOMB_GPU", gpu_flag)
+        else:
+            monkeypatch.delenv("PEAKCOMB_GPU", raising=False)
+        assert pc_gpu.normalize_device_request(None) == "cpu"
+        assert pc_gpu.normalize_device_request("auto") == "cpu"
+        assert pc_gpu.get_gpu_backend(None, refresh=True).backend == "cpu"
+
+    monkeypatch.setenv("PEAKCOMB_DEVICE", "auto")
+    monkeypatch.setenv("PEAKCOMB_GPU", "1")
+    monkeypatch.setenv("SYNRAD_GPU", "0")
+    assert pc_gpu.normalize_device_request(None) == "auto"
+    assert pc_gpu.normalize_device_request("auto") == "auto"

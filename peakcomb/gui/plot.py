@@ -10,14 +10,15 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolb
 from matplotlib.figure import Figure
 from matplotlib.widgets import SpanSelector
 
-matplotlib.rcParams["font.family"] = "sans-serif"
-matplotlib.rcParams["font.sans-serif"] = ["Arial", "Microsoft YaHei", "DejaVu Sans"]
-matplotlib.rcParams["axes.unicode_minus"] = False
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
 from ..figures import ViewOptions, render_split, render_strain
 from ..limits import MAX_PREVIEW_POINTS
 from ..models import FitResult, Spectrum
+
+matplotlib.rcParams["font.family"] = "sans-serif"
+matplotlib.rcParams["font.sans-serif"] = ["Arial", "Microsoft YaHei", "DejaVu Sans"]
+matplotlib.rcParams["axes.unicode_minus"] = False
 
 AXIS_LABELS = {
     "d_a": r"$d$ (Å)",

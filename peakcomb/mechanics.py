@@ -42,11 +42,19 @@ class StrainStressReport:
 
 def hydrostatic_modulus_gpa(e_gpa: float, nu: float, k_gpa: float | None = None) -> float:
     """Return E/(1-2ν), equal to 3K."""
-    if k_gpa not in (None, 0.0) and math.isfinite(float(k_gpa)):
-        return 3.0 * float(k_gpa)
-    denom = 1.0 - 2.0 * float(nu)
+    if k_gpa not in (None, 0.0):
+        k_val = float(k_gpa)
+        if not math.isfinite(k_val) or k_val <= 0.0:
+            raise ValueError("k_gpa must be positive and finite when provided.")
+        return 3.0 * k_val
+    nu_val = float(nu)
+    if not math.isfinite(nu_val):
+        raise ValueError("ν must be finite for hydrostatic conversion.")
+    denom = 1.0 - 2.0 * nu_val
     if abs(denom) < 1e-12:
         raise ValueError("ν must not be 0.5 for hydrostatic conversion.")
+    if nu_val < -1.0 or nu_val >= 0.5:
+        raise ValueError("ν must be in [-1.0, 0.5) for hydrostatic conversion.")
     return float(e_gpa) / denom
 
 
@@ -72,8 +80,12 @@ def analyze_components(components: list[Component], session: Session) -> StrainS
     d0, source = resolve_d0(components, session)
     e_gpa = float(session.e_gpa)
     nu = float(session.nu)
-    k_gpa = float(session.k_gpa) if session.k_gpa not in (None, 0.0) else e_gpa / (3.0 * (1.0 - 2.0 * nu))
     modulus = hydrostatic_modulus_gpa(e_gpa, nu, session.k_gpa)
+    k_gpa = (
+        float(session.k_gpa)
+        if session.k_gpa not in (None, 0.0) and math.isfinite(float(session.k_gpa))
+        else modulus / 3.0
+    )
     live = []
     for item in components:
         if item.d_a in (None, 0.0):

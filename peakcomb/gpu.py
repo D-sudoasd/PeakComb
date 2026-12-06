@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import math
 import os
+import sys
 import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import warnings
@@ -55,12 +56,14 @@ class GPUDeviceInfo:
 
 
 def _env_disables_gpu() -> bool:
+    raw_dev = os.environ.get(DEVICE_ENV_VAR, "").strip().lower()
+    if raw_dev in (_DISABLE_TOKENS | {"cpu", "none"}):
+        return True
+    if raw_dev and raw_dev != "auto":
+        return False
     raw_flag = os.environ.get(GPU_ENABLE_ENV_VAR, "").strip().lower()
     if raw_flag:
         return raw_flag in _DISABLE_TOKENS
-    raw_dev = os.environ.get(DEVICE_ENV_VAR, "").strip().lower()
-    if raw_dev:
-        return raw_dev in {"cpu", "none", "off", "false", "0"}
     raw_global = os.environ.get(GLOBAL_GPU_ENABLE_ENV_VAR, "").strip().lower()
     return raw_global in _DISABLE_TOKENS
 
@@ -422,12 +425,12 @@ def get_gpu_backend(device: Optional[str] = "auto", *, refresh: bool = False) ->
 def clear_gpu_cache() -> None:
     with _LOCK:
         _CACHED_BACKENDS.clear()
-    try:
-        import cupy as cp
-
-        cp.get_default_memory_pool().free_all_blocks()
-    except Exception:
-        pass
+    cp = sys.modules.get("cupy")
+    if cp is not None:
+        try:
+            cp.get_default_memory_pool().free_all_blocks()
+        except Exception:
+            pass
 
 
 def compute_vram_batch_size(
@@ -473,7 +476,7 @@ def peak_design_matrix_batch_gpu(
     device: Optional[str] = "auto",
 ) -> np.ndarray:
     """Evaluate PseudoVoigt comb basis `(B, M, P)` across `B` shared `$hwhm` values in float64."""
-    normalize_device_request(device)
+    req = normalize_device_request(device)
     x_arr = np.ascontiguousarray(x, dtype=np.float64).reshape(-1)
     c_arr = np.ascontiguousarray(centers, dtype=np.float64).reshape(-1)
     h_arr = np.ascontiguousarray(hwhms, dtype=np.float64).reshape(-1)
@@ -554,6 +557,8 @@ def peak_design_matrix_batch_gpu(
                 clear_gpu_cache()
                 chunk = max(1, step // 2)
                 continue
+            if req in ("cupy", "opencl") and not _is_oom_error(exc):
+                raise
             return _pv_basis_cpu_batch(x_arr, c_arr, h_arr, eta)
     return out
 
@@ -763,7 +768,7 @@ def solve_nnls_gpu(
     tol: float = 1e-14,
 ) -> Tuple[np.ndarray, float]:
     """Solve `min_{w >= 0} || design @ w - y ||_2` in float64 via GPU augmented thin-QR + exact KKT NNLS."""
-    normalize_device_request(device)
+    req = normalize_device_request(device)
     A = np.ascontiguousarray(design, dtype=np.float64)
     yv = np.ascontiguousarray(y, dtype=np.float64).reshape(-1)
     if A.ndim != 2:
@@ -804,6 +809,15 @@ def solve_nnls_gpu(
 
             assert info.opencl_target is not None
             ctx, queue, krns, op_lock = _get_opencl_runtime(info.opencl_target)
+            if m_pts >= k_cols + 1:
+                r_aug = _scipy_qr(np.column_stack([A, yv]), mode="r", check_finite=False)[0]
+                r_mat = np.ascontiguousarray(r_aug[:k_cols, :k_cols], dtype=np.float64)
+                z_vec = np.ascontiguousarray(r_aug[:k_cols, k_cols], dtype=np.float64)
+                perp_norm = abs(float(r_aug[k_cols, k_cols]))
+                diag_r = np.abs(np.diag(r_mat))
+                if diag_r.size == k_cols and np.all(diag_r > 1e-12 * max(1.0, float(np.max(diag_r)))):
+                    coeff, r_tri = _scipy_nnls(r_mat, z_vec)
+                    return coeff, float(math.hypot(float(r_tri), perp_norm))
             mf = cl.mem_flags
             G = np.empty((k_cols, k_cols), dtype=np.float64)
             c = np.empty((k_cols,), dtype=np.float64)
@@ -825,22 +839,15 @@ def solve_nnls_gpu(
                 )
                 cl.enqueue_copy(queue, G, G_b)
                 cl.enqueue_copy(queue, c, c_b).wait()
-            if m_pts >= k_cols + 1:
-                r_aug = _scipy_qr(np.column_stack([A, yv]), mode="r", check_finite=False)[0]
-                r_mat = np.ascontiguousarray(r_aug[:k_cols, :k_cols], dtype=np.float64)
-                z_vec = np.ascontiguousarray(r_aug[:k_cols, k_cols], dtype=np.float64)
-                perp_norm = abs(float(r_aug[k_cols, k_cols]))
-                diag_r = np.abs(np.diag(r_mat))
-                if diag_r.size == k_cols and np.all(diag_r > 1e-12 * max(1.0, float(np.max(diag_r)))):
-                    coeff, r_tri = _scipy_nnls(r_mat, z_vec)
-                    return coeff, float(math.hypot(float(r_tri), perp_norm))
             w_init = _fista_nnls_from_gram_numpy(G, c, max_iter=max_pgd_iter, tol=tol)
             return _active_set_kkt_polish(A, yv, G, c, w_init, tol=tol)
 
         return _scipy_nnls(A, yv)
     except _DOMAIN_ERRORS:
         raise
-    except Exception:
+    except Exception as exc:
+        if req in ("cupy", "opencl") and not _is_oom_error(exc):
+            raise
         return _scipy_nnls(A, yv)
 
 
@@ -877,7 +884,7 @@ def search_shared_hwhm_nnls(
     device: Optional[str] = "auto",
 ) -> SharedHwhmSearchResult:
     """Find optimal shared `$hwhm` via batched GPU grid evaluation + golden-section NNLS polish."""
-    normalize_device_request(device)
+    req = normalize_device_request(device)
     x_arr = np.ascontiguousarray(x, dtype=np.float64).reshape(-1)
     y_arr = np.ascontiguousarray(y, dtype=np.float64).reshape(-1)
     c_arr = np.ascontiguousarray(centers, dtype=np.float64).reshape(-1)
@@ -1009,20 +1016,37 @@ def search_shared_hwhm_nnls(
                 return coeffs, wssrs
             except _DOMAIN_ERRORS:
                 raise
-            except Exception:
-                pass
+            except Exception as exc:
+                if req in ("cupy", "opencl") and not _is_oom_error(exc):
+                    raise
 
         pv_all = peak_design_matrix_batch_gpu(x_arr, c_arr, cand_hwhms, shape=eta, device=device)
-        coeffs_fb: List[np.ndarray] = []
-        wssrs_fb = np.empty(n_c, dtype=np.float64)
-        for idx in range(n_c):
+
+        def _solve_fb_slice(idx: int) -> Tuple[np.ndarray, float]:
             pk = pv_all[idx]
             if inv_sig is not None:
                 pk = pk * inv_sig[:, None]
             des = pk if bkg_w is None else np.column_stack([pk, bkg_w])
+            if info.backend == "opencl" and m_pts >= k_cols + 1:
+                r_aug = _scipy_qr(np.column_stack([des, y_w]), mode="r", check_finite=False)[0]
+                r_mat = np.ascontiguousarray(r_aug[:k_cols, :k_cols], dtype=np.float64)
+                z_vec = np.ascontiguousarray(r_aug[:k_cols, k_cols], dtype=np.float64)
+                perp = abs(float(r_aug[k_cols, k_cols]))
+                diag_r = np.abs(np.diag(r_mat))
+                if diag_r.size == k_cols and np.all(diag_r > 1e-12 * max(1.0, float(np.max(diag_r)))):
+                    cf, r_tri = _scipy_nnls(r_mat, z_vec)
+                    return cf, float(r_tri * r_tri + perp * perp)
             cf, rn = solve_nnls_gpu(des, y_w, device=device)
-            coeffs_fb.append(cf)
-            wssrs_fb[idx] = float(rn * rn)
+            return cf, float(rn * rn)
+
+        workers = min(n_c, min(16, max(2, int(os.cpu_count() or 4) // 2)))
+        if info.backend == "opencl" and workers > 1 and n_c >= 4:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                solved_fb = list(pool.map(_solve_fb_slice, range(n_c)))
+        else:
+            solved_fb = [_solve_fb_slice(idx) for idx in range(n_c)]
+        coeffs_fb = [item[0] for item in solved_fb]
+        wssrs_fb = np.array([item[1] for item in solved_fb], dtype=np.float64)
         return coeffs_fb, wssrs_fb
 
     # Phase 1: Batched GPU coarse grid evaluation (exact QR-compressed NNLS)
