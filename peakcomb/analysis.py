@@ -19,13 +19,17 @@ from .models import (
 
 
 def two_theta_deg_from_d(d_a: float, wavelength_a: float) -> float | None:
+    if not math.isfinite(d_a) or d_a <= 0 or wavelength_a <= 0:
+        return None
     arg = float(wavelength_a) / (2.0 * float(d_a))
-    if not math.isfinite(arg) or abs(arg) > 1.0 or d_a == 0.0:
+    if not math.isfinite(arg) or arg > 1.0:
         return None
     return math.degrees(2.0 * math.asin(arg))
 
 
 def d_from_two_theta_deg(two_theta_deg: float, wavelength_a: float) -> float | None:
+    if not (0.0 < two_theta_deg <= 180.0) or not math.isfinite(wavelength_a) or wavelength_a <= 0:
+        return None
     theta = math.radians(float(two_theta_deg) / 2.0)
     s = math.sin(theta)
     if s == 0.0 or not math.isfinite(s):
@@ -34,20 +38,20 @@ def d_from_two_theta_deg(two_theta_deg: float, wavelength_a: float) -> float | N
 
 
 def q_from_d(d_a: float) -> float | None:
-    if d_a == 0.0 or not math.isfinite(d_a):
+    if d_a <= 0.0 or not math.isfinite(d_a):
         return None
     return 2.0 * math.pi / float(d_a)
 
 
 def d_from_q(q_inv_a: float) -> float | None:
-    if q_inv_a == 0.0 or not math.isfinite(q_inv_a):
+    if q_inv_a <= 0.0 or not math.isfinite(q_inv_a):
         return None
     return 2.0 * math.pi / float(q_inv_a)
 
 
 def center_to_d(center: float, axis: str, wavelength_a: float) -> float | None:
     if axis == AXIS_D_A:
-        return float(center)
+        return float(center) if math.isfinite(center) and center > 0 else None
     if axis == AXIS_Q_INV_A:
         return d_from_q(center)
     if axis == AXIS_TWO_THETA_DEG:
@@ -94,44 +98,27 @@ def half_max_fwhm(x: np.ndarray, y: np.ndarray) -> float:
     x_fin = x_fin[order]
     y_fin = y_fin[order]
 
-    endpoints = [float(v) for v in (y_fin[0], y_fin[-1]) if math.isfinite(float(v))]
-    if endpoints:
-        baseline = float(np.median(endpoints))
-    else:
-        baseline = float(0.5 * (y_fin[0] + y_fin[-1]))
-
+    baseline = 0.5 * (y_fin[0] + y_fin[-1])
     net = y_fin - baseline
-    peak = float(np.max(net))
-    if not math.isfinite(peak) or peak <= 0.0:
+    k = int(np.argmax(net))
+    if not math.isfinite(net[k]) or net[k] <= 0.0:
         raise ValueError("No positive peak above the endpoint baseline.")
 
-    half_level = 0.5 * peak
-    above = net >= half_level
-    if not np.any(above):
-        raise ValueError("Cannot find half-maximum crossing.")
-    idx = np.flatnonzero(above)
+    # Use the two crossings adjacent to the strongest lobe. A second peak
+    # beyond a valley below half height must not inflate the first width.
+    half = 0.5 * net[k]
+    left = np.flatnonzero(net[:k] <= half)
+    right = np.flatnonzero(net[k + 1:] <= half)
+    if not left.size or not right.size:
+        raise ValueError("Cannot find both half-maximum crossings.")
 
-    width = abs(float(x_fin[idx[-1]] - x_fin[idx[0]])) if idx[-1] > idx[0] else 0.0
-    if width <= 0.0:
-        k_left = int(idx[0])
-        k_right = int(idx[-1])
-        if k_left > 0 and net[k_left] > net[k_left - 1]:
-            frac_l = max(0.0, min(1.0, float((half_level - net[k_left - 1]) / (net[k_left] - net[k_left - 1]))))
-            x_left = float(x_fin[k_left - 1] + frac_l * (x_fin[k_left] - x_fin[k_left - 1]))
-        else:
-            x_left = float(x_fin[k_left])
-        if k_right + 1 < x_fin.size and net[k_right] > net[k_right + 1]:
-            frac_r = max(0.0, min(1.0, float((net[k_right] - half_level) / (net[k_right] - net[k_right + 1]))))
-            x_right = float(x_fin[k_right] + frac_r * (x_fin[k_right + 1] - x_fin[k_right]))
-        else:
-            x_right = float(x_fin[k_right])
-        width = abs(float(x_right - x_left))
-        if width <= 0.0:
-            diffs = np.abs(np.diff(x_fin))
-            pos_diffs = diffs[diffs > 0.0]
-            if pos_diffs.size > 0:
-                width = float(np.median(pos_diffs))
+    def crossing(outer: int, inner: int) -> float:
+        fraction = (half - net[outer]) / (net[inner] - net[outer])
+        return float(x_fin[outer] + fraction * (x_fin[inner] - x_fin[outer]))
 
+    a = int(left[-1])
+    b = k + 1 + int(right[0])
+    width = crossing(b, b - 1) - crossing(a, a + 1)
     if not math.isfinite(width) or width <= 0.0:
         raise ValueError("Cannot determine positive FWHM from peak points.")
     return width

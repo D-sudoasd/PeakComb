@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,6 +14,7 @@ import yaml
 
 from . import __version__
 from .figures import plot_distribution, plot_overlay, plot_residual, plot_strain
+from .io import protect_spectrum, write_xy
 from .models import FitResult, Session
 
 INTERPRETATION_BOUNDARY = (
@@ -74,16 +77,39 @@ def _distribution_frame(result: FitResult) -> pd.DataFrame:
     return frame
 
 
+def _finite_fields(values: dict) -> dict:
+    """Encode unavailable QC fields, including disabled stress, as JSON null."""
+    return {
+        name: None if isinstance(value, float) and not math.isfinite(value) else value
+        for name, value in values.items()
+    }
+
+
 def export_run(result: FitResult, output_dir: str | Path, session: Session | None = None) -> ExportBundle:
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    used_session = session or result.session
+    # When reusing a destination, avoid labelling an old solver run as
+    # evidence for a new NNLS result. Preserve the earlier delivery intact.
+    files = ("fit.peaks", "fit.lua", "fit.log", "fit.fit", "fit.peaks_err", "input.xy")
+    if result.fitter != "fityk" and any((out / name).exists() for name in files):
+        out = Path(tempfile.mkdtemp(prefix="nnls-", dir=out))
+    targets = (
+        *files, "components.csv", "curves.csv", "distribution.csv", "qc.json", "session.yaml",
+        "overlay_current.png", "origin/peakcomb.xlsx", "figures/overlay.png", "figures/residual.png",
+        "figures/distribution.png", "figures/strain.png", "figures/stress.png",
+        "figures/overlay.pdf", "figures/overlay.svg", "figures/distribution.pdf",
+    )
+    for source in (result.source_path, result.session.input_path, used_session.input_path):
+        protect_spectrum(source, out, targets)
     figures = out / "figures"
     figures.mkdir(exist_ok=True)
-    used_session = session or result.session
     bundle = ExportBundle(output_dir=out)
 
     session_path = out / "session.yaml"
     payload = used_session.to_dict()
+    if result.fitter == "fityk":
+        payload["fitting_method"] = result.session.fitting_method
     payload["peakcomb_version"] = __version__
     payload["exported_at"] = datetime.now(timezone.utc).isoformat()
     payload["interpretation_boundary"] = INTERPRETATION_BOUNDARY
@@ -92,26 +118,35 @@ def export_run(result: FitResult, output_dir: str | Path, session: Session | Non
     bundle.paths.append(session_path)
 
     components_path = out / "components.csv"
-    _components_frame(result).to_csv(components_path, index=False)
+    components = _components_frame(result)
+    components.to_csv(components_path, index=False)
     bundle.paths.append(components_path)
 
     curves_path = out / "curves.csv"
-    _curves_frame(result).to_csv(curves_path, index=False)
+    curves = _curves_frame(result)
+    curves.to_csv(curves_path, index=False)
     bundle.paths.append(curves_path)
 
     distribution_path = out / "distribution.csv"
-    _distribution_frame(result).to_csv(distribution_path, index=False)
+    distribution_frame = _distribution_frame(result)
+    distribution_frame.to_csv(distribution_path, index=False)
     bundle.paths.append(distribution_path)
 
     qc_path = out / "qc.json"
-    qc_payload = result.qc.to_dict()
+    qc_payload = _finite_fields(result.qc.to_dict())
     qc_payload["interpretation_boundary"] = INTERPRETATION_BOUNDARY
     qc_payload["peakcomb_version"] = __version__
     if result.mechanics is not None:
-        qc_payload["mechanics"] = result.mechanics.to_dict()
-    qc_path.write_text(json.dumps(qc_payload, indent=2), encoding="utf-8")
+        qc_payload["mechanics"] = _finite_fields(result.mechanics.to_dict())
+    qc_path.write_text(json.dumps(qc_payload, indent=2, allow_nan=False), encoding="utf-8")
     bundle.paths.append(qc_path)
 
+    if result.fitter == "fityk":
+        bundle.paths.append(write_xy(out / "input.xy", result.x, result.y_obs))
+        for name, content in (("fit.fit", result.fit_state), ("fit.peaks_err", result.fit_errors)):
+            if content:
+                (out / name).write_bytes(content)
+                bundle.paths.append(out / name)
     if result.lua_text:
         lua_path = out / "fit.lua"
         lua_path.write_text(result.lua_text, encoding="utf-8")
@@ -141,9 +176,9 @@ def export_run(result: FitResult, output_dir: str | Path, session: Session | Non
     origin_dir.mkdir(exist_ok=True)
     xlsx_path = origin_dir / "peakcomb.xlsx"
     with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
-        _components_frame(result).to_excel(writer, sheet_name="components", index=False)
-        _curves_frame(result).to_excel(writer, sheet_name="curves", index=False)
-        _distribution_frame(result).to_excel(writer, sheet_name="distribution", index=False)
+        components.to_excel(writer, sheet_name="components", index=False)
+        curves.to_excel(writer, sheet_name="curves", index=False)
+        distribution_frame.to_excel(writer, sheet_name="distribution", index=False)
         pd.DataFrame([result.qc.to_dict()]).to_excel(writer, sheet_name="qc", index=False)
     bundle.paths.append(xlsx_path)
     return bundle

@@ -92,6 +92,14 @@ def normalize_device_request(device: Optional[str] = None) -> str:
     return aliases[raw]
 
 
+def single_basis_device(device: Optional[str], n_points: int, n_peaks: int) -> str:
+    """Avoid starting a device for a small, single-width host-to-host fit."""
+    request = normalize_device_request(device)
+    if request == "auto" and n_points * n_peaks < 65_536:
+        return "cpu"
+    return request
+
+
 def is_nvidia_device_identity(platform_name: str, device_name: str, vendor_id: int) -> bool:
     if int(vendor_id or 0) == NVIDIA_VENDOR_ID:
         return True

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QCursor
+from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -43,7 +44,7 @@ from ..baseline import BASELINE_METHODS, subtract_in_window
 from ..export import export_run
 from ..fityk_runtime import detect_cfityk
 from ..mechanics import D0_AREA_WEIGHTED, D0_MANUAL, D0_PEAK_MAX, analyze_components
-from ..io import load_spectrum
+from ..io import load_spectrum, wavelength_from_energy_kev
 from ..limits import MAX_COMB_PEAKS, MAX_TABLE_ROWS
 from ..figures import ViewOptions, plot_overlay
 from ..models import BackgroundKind, FitMode, FitResult, PeakSeed, SeedMethod, Session, Spectrum
@@ -66,19 +67,23 @@ ABOUT_TEXT = (
 )
 
 
-class _PreviewWorker(QObject):
+class _FitWorker(QObject):
     finished = Signal(object, int)
     failed = Signal(str, int)
 
-    def __init__(self, session: Session, spectrum: Spectrum, generation: int) -> None:
+    def __init__(self, session: Session, spectrum: Spectrum, generation: int, work: Path | None) -> None:
         super().__init__()
         self._session = session
         self._spectrum = spectrum
         self._generation = generation
+        self._work = work
 
     def run(self) -> None:
         try:
-            result = preview_fit(self._session, self._spectrum)
+            if self._work is None:
+                result = preview_fit(self._session, self._spectrum)
+            else:
+                result = official_fit(self._session, self._spectrum, self._work)
             self.finished.emit(result, self._generation)
         except Exception as exc:
             self.failed.emit(str(exc), self._generation)
@@ -115,13 +120,16 @@ class PeakCombWindow(QMainWindow):
         self._preview_timer.setSingleShot(True)
         self._preview_timer.setInterval(280)
         self._preview_timer.timeout.connect(self.refresh_preview)
-        self._building = False
-        self._preview_busy = False
-        self._preview_pending = False
+        self._closing = False
+        self._pending_fit: tuple[Session, Spectrum, Path | None] | None = None
         self._preview_generation = 0
         self._thread: QThread | None = None
-        self._worker: _PreviewWorker | None = None
+        self._worker: _FitWorker | None = None
         self._build()
+        self.axis_combo.currentIndexChanged.connect(self._schedule_preview)
+        self.energy_spin.editingFinished.connect(self._schedule_preview)
+        self.bkg_combo.currentIndexChanged.connect(self._schedule_preview)
+        self.comb_same.toggled.connect(self._schedule_preview)
         self._update_cfityk_status()
 
     def _build(self) -> None:
@@ -429,23 +437,15 @@ class PeakCombWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "读取失败", str(exc))
             return
+        self._invalidate_fit()
         self.spectrum_raw = spectrum
-        self.spectrum = Spectrum(
-            x=spectrum.x.copy(),
-            y=spectrum.y.copy(),
-            sigma=None if spectrum.sigma is None else spectrum.sigma.copy(),
-            path=spectrum.path,
-            axis=spectrum.axis,
-            wavelength_a=spectrum.wavelength_a,
-            energy_kev=spectrum.energy_kev,
-        )
+        self.spectrum = replace(spectrum)
         self.baseline_y = None
         self.session.baseline_method = "none"
         self.baseline_status.setText("未扣背底")
         self.path_label.setText(str(Path(path).name))
         self.session.input_path = path
         self.session.peaks = []
-        self.result = None
         lo, hi = float(spectrum.x.min()), float(spectrum.x.max())
         pad = max(0.05 * (hi - lo), 1e-6)
         for box in (self.xmin_spin, self.xmax_spin, self.comb_xmin_spin, self.comb_xmax_spin):
@@ -466,7 +466,7 @@ class PeakCombWindow(QMainWindow):
         self.session.compute_stress = self.compute_stress.isChecked()
         self.session.axis = self.axis_combo.currentData()
         self.session.energy_kev = self.energy_spin.value()
-        self.session.wavelength_a = self.spectrum.wavelength_a
+        self.session.wavelength_a = wavelength_from_energy_kev(self.session.energy_kev)
         self.session.xmin = self.xmin_spin.value()
         self.session.xmax = self.xmax_spin.value()
         if self.comb_same.isChecked():
@@ -475,7 +475,6 @@ class PeakCombWindow(QMainWindow):
         else:
             self.session.comb_xmin = self.comb_xmin_spin.value()
             self.session.comb_xmax = self.comb_xmax_spin.value()
-        self.session.baseline_method = self.baseline_combo.currentData()
         self.session.mode = FitMode(self.mode_combo.currentData())
         self.session.fwhm = self.fwhm_spin.value()
         self.session.shape = self.shape_spin.value()
@@ -486,9 +485,9 @@ class PeakCombWindow(QMainWindow):
         self.session.spacing_factor = self.spacing_spin.value()
         self.session.seed_method = SeedMethod(self.seed_combo.currentData())
         self.session.d0 = None if d0 <= 0.0 else d0
-        if self.session.d0_source == D0_MANUAL and self.session.d0 is None:
-            self.session.d0_source = D0_PEAK_MAX
         self.spectrum.axis = self.session.axis
+        self.spectrum.energy_kev = self.session.energy_kev
+        self.spectrum.wavelength_a = self.session.wavelength_a
         return self.session
 
     def reseed(self) -> None:
@@ -523,6 +522,7 @@ class PeakCombWindow(QMainWindow):
         self.session.peaks = []
         if self.spectrum is None:
             return
+        self._invalidate_fit()
         lo, hi = float(self.spectrum.x.min()), float(self.spectrum.x.max())
         xmin, xmax = self.xmin_spin.value(), self.xmax_spin.value()
         if (xmax - xmin) > 0.95 * (hi - lo + 1e-12):
@@ -566,9 +566,15 @@ class PeakCombWindow(QMainWindow):
     def _update_mechanics(self, *_args) -> None:
         if self.result is None:
             return
-        session = self._collect_session()
-        if session is None:
+        # Only mechanics controls can update a completed fit. Peak parameters,
+        # input identity and calibration belong to the worker snapshot.
+        controls = self._collect_session()
+        if controls is None:
             return
+        session = replace(
+            self.result.session, d0=controls.d0, d0_source=controls.d0_source,
+            e_gpa=controls.e_gpa, nu=controls.nu, compute_stress=controls.compute_stress,
+        )
         try:
             report = analyze_components(self.result.components, session)
         except Exception as exc:
@@ -638,16 +644,32 @@ class PeakCombWindow(QMainWindow):
             self.seed_combo.setCurrentText("对称密梳")
         self.reseed()
 
+    def _invalidate_fit(self) -> None:
+        self._preview_generation += 1
+        self._preview_timer.stop()
+        self._pending_fit = None
+        self.result = None
+        self.table.setRowCount(0)
+        self.mech_label.clear()
+
     def _schedule_preview(self) -> None:
-        if self.spectrum is None:
+        if self.spectrum is None or self._closing:
             return
+        self._invalidate_fit()
         self._preview_timer.start()
 
     def refresh_preview(self) -> None:
-        if self.spectrum is None:
+        self._request_fit(work=None)
+
+    def _request_fit(self, work: Path | None) -> None:
+        if self.spectrum is None or self._closing:
             return
+        self._invalidate_fit()
         session = self._collect_session()
         if session is None:
+            return
+        if session.d0_source == D0_MANUAL and session.d0 is None:
+            self.statusBar().showMessage("请先输入正的参考晶面间距 d0（Å）。")
             return
         if session.mode is FitMode.DISTRIBUTION:
             try:
@@ -669,21 +691,20 @@ class PeakCombWindow(QMainWindow):
                     self.spacing_spin.blockSignals(True)
                     self.spacing_spin.setValue(max(step / session.fwhm, 0.1))
                     self.spacing_spin.blockSignals(False)
-        if self._preview_busy:
-            self._preview_pending = True
-            return
-        self._start_preview_job(session)
-
-    def _start_preview_job(self, session: Session) -> None:
-        self._preview_busy = True
-        self._preview_pending = False
-        self._preview_generation += 1
-        generation = self._preview_generation
+        # One running job and at most one pending replacement. The GUI never
+        # edits array data in place, so only the spectrum metadata needs copying.
         snapshot = Session.from_dict(session.to_dict())
-        self.statusBar().showMessage("正在预览…")
-        QApplication.setOverrideCursor(QCursor(Qt.CursorShape.WaitCursor))
+        job = (snapshot, replace(self.spectrum), work)
+        if self._thread is not None:
+            self._pending_fit = job
+            self.statusBar().showMessage("正在等待上一个计算结束…")
+            return
+        self._start_fit(*job)
+
+    def _start_fit(self, session: Session, spectrum: Spectrum, work: Path | None) -> None:
+        self.statusBar().showMessage("正在预览…" if work is None else "正在拟合…")
         thread = QThread(self)
-        worker = _PreviewWorker(snapshot, self.spectrum, generation)
+        worker = _FitWorker(session, spectrum, self._preview_generation, work)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.finished.connect(self._on_preview_finished)
@@ -691,74 +712,66 @@ class PeakCombWindow(QMainWindow):
         worker.finished.connect(thread.quit)
         worker.failed.connect(thread.quit)
         thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(self._finish_fit)
         thread.finished.connect(thread.deleteLater)
         self._thread = thread
         self._worker = worker
         thread.start()
 
-    def _finish_preview_job(self) -> None:
-        QApplication.restoreOverrideCursor()
-        self._preview_busy = False
+    def _finish_fit(self) -> None:
+        # Only release the last references after QThread has actually exited.
         self._worker = None
         self._thread = None
-        if self._preview_pending:
-            self._preview_pending = False
-            QTimer.singleShot(0, self.refresh_preview)
+        if self._closing:
+            QTimer.singleShot(0, self.close)
+        elif self._pending_fit is not None:
+            job, self._pending_fit = self._pending_fit, None
+            self._start_fit(*job)
 
     def _on_preview_finished(self, result: FitResult, generation: int) -> None:
-        if generation != self._preview_generation:
-            self._finish_preview_job()
+        if generation != self._preview_generation or self._closing:
             return
         self.result = result
         self._update_mechanics()
-        extra = ""
+        extras = list(result.qc.warnings)
         if result.qc.n_peaks >= MAX_COMB_PEAKS:
-            extra = f"  （密梳已封顶 {MAX_COMB_PEAKS} 峰）"
+            extras.append(f"密梳已封顶 {MAX_COMB_PEAKS} 峰")
         self.statusBar().showMessage(
-            f"NNLS  Rwp={result.qc.rwp:.4g}  N={result.qc.n_peaks}  FWHM={result.session.fwhm:g}{extra}"
+            f"{result.fitter}  Rwp={result.qc.rwp:.4g}  N={result.qc.n_peaks}  "
+            f"FWHM={result.components[0].fwhm:g}  "
+            f"shared_FWHM={'OK' if result.qc.shared_fwhm_ok else 'CHECK'}  " + "  ".join(extras)
         )
-        self._finish_preview_job()
 
     def _on_preview_failed(self, message: str, generation: int) -> None:
-        if generation == self._preview_generation:
+        if generation == self._preview_generation and not self._closing:
             self.statusBar().showMessage(message, 8000)
-        self._finish_preview_job()
 
     def run_fityk(self) -> None:
         if self.spectrum is None:
             QMessageBox.information(self, "PeakComb", "先打开一条谱。")
             return
-        session = self._collect_session()
-        if session is None:
-            return
         work = Path(self.session.input_path).expanduser().resolve().parent / "_peakcomb_work"
-        work.mkdir(parents=True, exist_ok=True)
-        try:
-            result = official_fit(session, self.spectrum, work)
-        except Exception as exc:
-            QMessageBox.warning(self, "拟合失败", str(exc))
-            return
-        self.result = result
-        self._update_mechanics()
-        self.statusBar().showMessage(
-            f"{result.fitter}  Rwp={result.qc.rwp:.4g}  shared_FWHM={'OK' if result.qc.shared_fwhm_ok else 'CHECK'}"
-        )
-        if result.qc.warnings:
-            QMessageBox.information(self, "QC", "\n".join(result.qc.warnings))
+        self._request_fit(work)
 
     def export_current(self) -> None:
         if self.result is None:
             QMessageBox.information(self, "PeakComb", "先预览或拟合。")
             return
-        source = Path(self.session.input_path)
+        if self.d0_source.currentData() == D0_MANUAL and self.d0_spin.value() <= 0.0:
+            self.statusBar().showMessage("请先输入正的参考晶面间距 d0（Å）。")
+            return
+        source = Path(self.result.session.input_path)
         default = source.parent / f"{source.stem}_peakcomb"
         out_dir = QFileDialog.getExistingDirectory(self, "选择导出目录", str(default))
         if not out_dir:
-            out_dir = str(default)
-        Path(out_dir).mkdir(parents=True, exist_ok=True)
-        bundle = export_run(self.result, out_dir, self.session)
-        pretty = Path(out_dir) / "overlay_current.png"
-        plot_overlay(self.result, pretty, options=self._view_options(), dpi=360)
+            return
+        try:
+            bundle = export_run(self.result, out_dir)
+            pretty = bundle.output_dir / "overlay_current.png"
+            plot_overlay(self.result, pretty, options=self._view_options(), dpi=360)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "导出失败", str(exc))
+            return
         QMessageBox.information(self, "已导出", f"当前图：{pretty}\n其余文件：{bundle.output_dir}")
 
     def _fill_table(self, result: FitResult) -> None:
@@ -908,15 +921,8 @@ class PeakCombWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "扣背底失败", str(exc))
             return
-        self.spectrum = Spectrum(
-            x=self.spectrum_raw.x.copy(),
-            y=corrected,
-            sigma=self.spectrum_raw.sigma,
-            path=self.spectrum_raw.path,
-            axis=self.spectrum_raw.axis,
-            wavelength_a=self.spectrum_raw.wavelength_a,
-            energy_kev=self.spectrum_raw.energy_kev,
-        )
+        self._invalidate_fit()
+        self.spectrum = replace(self.spectrum_raw, y=corrected)
         self.baseline_y = baseline_full
         self.session.baseline_method = fitted.method
         self.baseline_status.setText(f"已扣 {fitted.method}（{fitted.backend}）")
@@ -928,15 +934,8 @@ class PeakCombWindow(QMainWindow):
     def restore_spectrum(self) -> None:
         if self.spectrum_raw is None:
             return
-        self.spectrum = Spectrum(
-            x=self.spectrum_raw.x.copy(),
-            y=self.spectrum_raw.y.copy(),
-            sigma=self.spectrum_raw.sigma,
-            path=self.spectrum_raw.path,
-            axis=self.spectrum_raw.axis,
-            wavelength_a=self.spectrum_raw.wavelength_a,
-            energy_kev=self.spectrum_raw.energy_kev,
-        )
+        self._invalidate_fit()
+        self.spectrum = replace(self.spectrum_raw)
         self.baseline_y = None
         self.session.baseline_method = "none"
         self.baseline_status.setText("未扣背底")
@@ -960,9 +959,13 @@ class PeakCombWindow(QMainWindow):
 
 
     def closeEvent(self, event) -> None:
-        if self._thread is not None and self._thread.isRunning():
-            self._thread.quit()
-            self._thread.wait(1000)
+        self._preview_timer.stop()
+        if self._thread is not None:
+            self._closing = True
+            self._pending_fit = None
+            self.statusBar().showMessage("计算结束后自动关闭。")
+            event.ignore()
+            return
         super().closeEvent(event)
 
 

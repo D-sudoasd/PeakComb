@@ -51,6 +51,7 @@ class Spectrum:
     axis: str = AXIS_D_A
     wavelength_a: float = DEFAULT_WAVELENGTH_A
     energy_kev: float | None = None
+    input_warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         self.x = np.asarray(self.x, dtype=float)
@@ -197,6 +198,7 @@ class QCReport:
     n_empty: int
     fitter: str
     warnings: list[str] = field(default_factory=list)
+    solver_wssr: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -219,3 +221,6 @@ class FitResult:
     log_text: str = ""
     work_dir: Path | None = None
     mechanics: Any = None
+    fit_state: bytes = b""
+    fit_errors: bytes = b""
+    source_path: Path | None = None

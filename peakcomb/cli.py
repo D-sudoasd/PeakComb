@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 
 from .baseline import subtract_in_window
 from .io import load_spectrum
+from .mechanics import D0_MANUAL, D0_PEAK_MAX
 from .models import BackgroundKind, FitMode, PeakSeed, SeedMethod, Session
 from .pipeline import official_fit, preview_fit
 from .export import export_run
@@ -37,7 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--centers", default="", help="Comma-separated peak centers for manual Domain seeding")
     parser.add_argument("--wavelength", type=float, default=None)
     parser.add_argument("--energy-kev", type=float, default=83.0)
-    parser.add_argument("--d0", type=float, default=None)
+    parser.add_argument("--d0", type=float, default=None, help="Manual reference spacing in Å (default: highest peak)")
     parser.add_argument("--preview-only", action="store_true")
     parser.add_argument("--nnls-only", action="store_true")
     parser.add_argument("--refine-fwhm", action="store_true", help="Refine shared FWHM ($hwhm)")
@@ -45,19 +47,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--device",
         choices=["auto", "gpu", "cupy", "opencl", "cpu"],
         default="auto",
-        help="Compute backend for NNLS comb & basis evaluation (default: auto -> discrete GPU)",
+        help="Compute backend for NNLS comb & basis evaluation (default: auto selects CPU for small single-width fits)",
     )
     parser.add_argument("--cfityk", default="")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.d0 is not None and (not math.isfinite(args.d0) or args.d0 <= 0):
+        parser.error("--d0 must be a positive finite spacing in Å")
     spectrum = load_spectrum(
         args.input,
         axis=args.axis,
         wavelength_a=args.wavelength,
-        energy_kev=None if args.wavelength else args.energy_kev,
+        energy_kev=None if args.wavelength is not None else args.energy_kev,
     )
     peaks = []
     seed_method = args.seed
@@ -68,11 +73,13 @@ def main(argv: list[str] | None = None) -> int:
         centers = [float(item) for item in args.centers.split(",") if item.strip()]
         peaks = [PeakSeed(center=center, height=1.0, label=f"P{i + 1}") for i, center in enumerate(centers)]
         seed_method = "manual"
+    applied_baseline = "none"
     if args.baseline and args.baseline != "none":
         xmin = args.xmin if args.xmin is not None else float(spectrum.x.min())
         xmax = args.xmax if args.xmax is not None else float(spectrum.x.max())
         corrected, _baseline, fitted = subtract_in_window(spectrum.x, spectrum.y, xmin, xmax, args.baseline)
         spectrum.y = corrected
+        applied_baseline = fitted.method
         print(f"baseline={fitted.method} backend={fitted.backend}")
     session = Session(
         input_path=str(Path(args.input)),
@@ -83,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
         xmax=args.xmax,
         comb_xmin=args.comb_xmin,
         comb_xmax=args.comb_xmax,
-        baseline_method=args.baseline,
+        baseline_method=applied_baseline,
         mode=FitMode(args.mode),
         fwhm=args.fwhm,
         refine_shared_fwhm=bool(args.refine_fwhm),
@@ -93,6 +100,7 @@ def main(argv: list[str] | None = None) -> int:
         seed_method=SeedMethod(seed_method),
         spacing_factor=args.spacing,
         d0=args.d0,
+        d0_source=D0_MANUAL if args.d0 is not None else D0_PEAK_MAX,
         cfityk_path=args.cfityk,
         peaks=peaks,
     )
@@ -102,8 +110,8 @@ def main(argv: list[str] | None = None) -> int:
         result = preview_fit(session, spectrum, device=args.device)
     else:
         result = official_fit(session, spectrum, out, force_nnls=args.nnls_only, device=args.device)
-    export_run(result, out, session)
-    print(f"fitter={result.fitter} rwp={result.qc.rwp:.4g} n={result.qc.n_peaks} out={out}")
+    bundle = export_run(result, out, session)
+    print(f"fitter={result.fitter} rwp={result.qc.rwp:.4g} n={result.qc.n_peaks} out={bundle.output_dir}")
     return 0
 
 

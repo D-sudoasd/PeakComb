@@ -10,12 +10,13 @@ from .gpu import (
     normalize_device_request,
     search_shared_hwhm_nnls,
     solve_nnls_gpu,
+    single_basis_device,
 )
 from .kernel import background_columns, peak_design_matrix
-from .limits import MAX_COND_ELEMENTS, MAX_PREVIEW_POINTS
+from .limits import MAX_PREVIEW_POINTS
 from .models import FitResult, PeakSeed, Session, Spectrum
-from .mechanics import analyze_components
-from .qc import build_qc
+from .mechanics import analyze_components, valid_spacing
+from .qc import build_qc, design_condition
 
 
 def _background_kind(session: Session) -> str:
@@ -29,7 +30,7 @@ def _assemble_design_matrix(peak_g: np.ndarray, bkg_g: np.ndarray | None) -> tup
 
 
 def _safe_analyze_components(components: list, session: Session):
-    has_live = any(item.area_frac > 0.0 and item.d_a not in (None, 0.0) for item in components)
+    has_live = any(item.area_frac > 0.0 and valid_spacing(item.d_a) for item in components)
     if not has_live:
         return None
     return analyze_components(components, session)
@@ -85,6 +86,7 @@ def nnls_preview(
         peak_g = peak_design_matrix(x, centers, hwhm=used_hwhm, shape=session.shape, device=device)
         design, n_bkg = _assemble_design_matrix(peak_g, bkg_g)
     else:
+        device = single_basis_device(device, x.size, centers.size)
         peak_g = peak_design_matrix(x, centers, hwhm=used_hwhm, shape=session.shape, device=device)
         design, n_bkg = _assemble_design_matrix(peak_g, bkg_g)
         coeff, _residual = solve_nnls_gpu(design, y, device=device)
@@ -97,12 +99,7 @@ def nnls_preview(
     y_fit = peak_curves.sum(axis=0) + y_bkg
     metrics = r_metrics(y, y_fit, sigma)
     components = components_from_arrays(session, used_seeds, heights, fwhm=used_fwhm, shape=session.shape)
-    cond = None
-    if design.size <= MAX_COND_ELEMENTS:
-        try:
-            cond = float(np.linalg.cond(design))
-        except np.linalg.LinAlgError:
-            cond = None
+    cond = design_condition(design)
     qc = build_qc(
         components,
         metrics,
@@ -110,6 +107,7 @@ def nnls_preview(
         design_cond=cond,
         empty_area_frac=session.empty_area_frac,
         expected_fwhm=used_fwhm,
+        extra_warnings=list(spectrum.input_warnings),
     )
     return FitResult(
         components=components,
@@ -122,6 +120,7 @@ def nnls_preview(
         qc=qc,
         fitter="preview_nnls",
         session=session,
+        source_path=spectrum.path,
         mechanics=_safe_analyze_components(components, session),
     )
 

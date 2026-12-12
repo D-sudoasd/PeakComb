@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -9,8 +10,9 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from .models import Component, PeakSeed, Session
+from .models import BackgroundKind, Component, PeakSeed, Session
 from .analysis import components_from_arrays
+from .lua import center_bounds, hwhm_bounds
 
 PEAKCOMB_CFITYK_ENV = "PEAKCOMB_CFITYK"
 PEAKTRACE_CFITYK_ENV = "FITYK_FLOW_CFITYK"
@@ -20,6 +22,10 @@ PEAKTRACE_ROOT = Path(__file__).resolve().parent.parent.parent / "PeakTrace"
 
 class FitykRuntimeError(RuntimeError):
     """Raised when cfityk cannot be run or its output cannot be parsed."""
+
+
+class FitykConstraintError(FitykRuntimeError):
+    """Returned parameters are consistent but outside the generated model."""
 
 
 @dataclass
@@ -79,13 +85,15 @@ def detect_cfityk(explicit: str | None = None) -> Path | None:
     return None
 
 
-def parse_peaks_text(text: str) -> list[ParsedPeak]:
+def parse_peaks_text(text: str, *, strict: bool = False) -> list[ParsedPeak]:
     peaks: list[ParsedPeak] = []
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
         parts = stripped.split()
+        if strict and len(parts) >= 2 and parts[1] == "PseudoVoigt" and len(parts) != 10:
+            raise FitykRuntimeError("Incomplete Fityk PseudoVoigt row.")
         if len(parts) < 6:
             continue
         if parts[1] not in {"PseudoVoigt", "PseudoVoigtA"}:
@@ -105,9 +113,82 @@ def parse_peaks_text(text: str) -> list[ParsedPeak]:
                     parameters=parameters,
                 )
             )
-        except ValueError:
+        except ValueError as exc:
+            if strict:
+                raise FitykRuntimeError("Unreadable Fityk PseudoVoigt row.") from exc
             continue
     return peaks
+
+
+def fitted_background(text: str, kind: BackgroundKind) -> list[float]:
+    """Read the polynomial in the coordinate system declared by render_fit_lua."""
+    expected = {
+        BackgroundKind.NONE: None,
+        BackgroundKind.CONSTANT: "Bg0",
+        BackgroundKind.LINEAR: "Bg1",
+        BackgroundKind.QUADRATIC: "Bg2",
+    }[kind]
+    rows = []
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts or parts[0].startswith("#"):
+            continue
+        if len(parts) < 2 or not parts[0].startswith("%"):
+            raise FitykRuntimeError("Malformed Fityk model row.")
+        if parts[1].startswith("Bg"):
+            rows.append(parts)
+        elif parts[1] != "PseudoVoigt":
+            raise FitykRuntimeError("Unexpected term in the fitted Fityk model.")
+    if expected is None and not rows:
+        return []
+    if len(rows) != 1 or rows[0][1] != expected:
+        raise FitykRuntimeError(f"Missing or unexpected Fityk background (expected {kind.value}).")
+    try:
+        coefficients = [float(token) for token in rows[0][6:]]
+    except ValueError as exc:
+        raise FitykRuntimeError("Unreadable Fityk background coefficients.") from exc
+    if len(coefficients) != int(expected[-1]) + 1 or not all(map(math.isfinite, coefficients)):
+        raise FitykRuntimeError("Invalid Fityk background coefficients.")
+    return coefficients
+
+
+def fit_objective(text: str, count: int) -> float:
+    """Return cfityk's own weighted objective, separate from the data-space residual."""
+    match = re.fullmatch(r"FIT_OK\s+wssr=(\S+)\s+n_peaks=(\d+)", text.strip())
+    if not match or int(match[2]) != count:
+        raise FitykRuntimeError("Missing or inconsistent Fityk completion record.")
+    try:
+        value = float(match[1])
+    except ValueError as exc:
+        raise FitykRuntimeError("Invalid Fityk objective.") from exc
+    if not math.isfinite(value) or value < 0:
+        raise FitykRuntimeError("Invalid Fityk objective.")
+    return value
+
+
+def _validate_model(parsed: list[ParsedPeak], count: int) -> None:
+    if not parsed or len(parsed) != count or len({p.raw_id for p in parsed}) != count:
+        raise FitykRuntimeError("Missing, repeated or unexpected Fityk peaks.")
+    for peak in parsed:
+        values = (peak.center, peak.height, peak.area, peak.fwhm, *peak.parameters)
+        if peak.peak_type != "PseudoVoigt" or len(peak.parameters) != 4 or not all(map(math.isfinite, values)):
+            raise FitykRuntimeError("Invalid Fityk PseudoVoigt parameters.")
+        height, center, hwhm, shape = peak.parameters
+        if (not math.isclose(height, peak.height) or not math.isclose(center, peak.center)
+                or not math.isclose(2 * hwhm, peak.fwhm)):
+            raise FitykRuntimeError("Fityk peak fields do not match their parameters.")
+        if (not math.isclose(peak.fwhm, parsed[0].fwhm, rel_tol=1e-10)
+                or not math.isclose(shape, parsed[0].parameters[3], rel_tol=1e-10)):
+            raise FitykRuntimeError("Fityk components do not share one width and shape.")
+
+
+def _check_bound(peak: ParsedPeak, field: str, value: float, bounds: tuple[float, float]) -> None:
+    # The model is written with 12 significant digits and read back with 17.
+    lo, hi = (float(f"{limit:.12g}") for limit in bounds)
+    if not lo <= value <= hi:
+        raise FitykConstraintError(
+            f"Peak {peak.raw_id} {field}={value:.17g} outside [{lo:.12g}, {hi:.12g}]."
+        )
 
 
 def components_from_peaks(
@@ -115,27 +196,23 @@ def components_from_peaks(
     parsed: list[ParsedPeak],
     seeds: list[PeakSeed],
 ) -> list[Component]:
-    if not parsed:
-        raise FitykRuntimeError("Fityk wrote no PseudoVoigt peaks.")
-    ordered = sorted(parsed, key=lambda item: item.center)
-    heights = [item.height for item in ordered]
-    used_seeds = [
-        PeakSeed(center=item.center, height=item.height, label=f"P{index + 1}")
-        for index, item in enumerate(ordered)
-    ]
-    # Prefer Fityk's reported FWHM; shared-width QC compares these values.
-    fwhm_values = [item.fwhm for item in ordered if item.fwhm > 0.0]
-    fwhm = float(sum(fwhm_values) / len(fwhm_values)) if fwhm_values else session.fwhm
-    shape = session.shape
-    if ordered[0].parameters and len(ordered[0].parameters) >= 4:
-        shape = float(ordered[0].parameters[3])
-    result = components_from_arrays(session, used_seeds, heights, fwhm=fwhm, shape=shape)
-    # Keep original seed count labels when centers stayed close.
-    if len(seeds) == len(result):
-        seed_order = sorted(range(len(seeds)), key=lambda i: seeds[i].center)
-        for component, seed_index in zip(result, seed_order, strict=True):
-            component.label = seeds[seed_index].label or component.label
-    return result
+    _validate_model(parsed, len(seeds))
+    # Fityk's "info peaks" follows function insertion order. Pair before
+    # sorting so crossing centers retain each seed's bounds and identity.
+    fitted = []
+    shape_bounds = (0.0, 1.0) if session.refine_shared_shape else (session.shape, session.shape)
+    for peak, seed in zip(parsed, seeds, strict=True):
+        height, center, hwhm, shape = peak.parameters
+        _check_bound(peak, "height", height, (0.0, 1e12))
+        _check_bound(peak, "center", center, center_bounds(session, seed.center))
+        _check_bound(peak, "hwhm", hwhm, hwhm_bounds(session))
+        _check_bound(peak, "shape", shape, shape_bounds)
+        fitted.append(PeakSeed(center, height, visible=seed.visible, label=seed.label))
+    fitted.sort(key=lambda item: item.center)
+    return components_from_arrays(
+        session, fitted, [item.height for item in fitted],
+        fwhm=2 * parsed[0].parameters[2], shape=parsed[0].parameters[3],
+    )
 
 
 def run_cfityk(
@@ -149,15 +226,17 @@ def run_cfityk(
         raise FitykRuntimeError(
             "cfityk.exe was not found. Set PEAKCOMB_CFITYK or install Fityk."
         )
-    command = [str(executable), "-q", "-I", str(script_path)]
-    completed = subprocess.run(
-        command,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        cwd=str(script_path.parent),
-    )
+    # Let the working directory locate the input and outputs once. Passing
+    # the caller's relative prefix a second time can silently run no script.
+    command = [str(executable.resolve()), "-q", "-I", "-n", script_path.name]
+    try:
+        completed = subprocess.run(
+            command, check=False, capture_output=True, text=True, errors="replace",
+            timeout=timeout, cwd=str(script_path.parent),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise FitykRuntimeError(f"cfityk timed out after {timeout:g} seconds.") from exc
     if completed.returncode != 0:
         raise FitykRuntimeError(
             f"cfityk exited {completed.returncode}: {completed.stderr or completed.stdout}"

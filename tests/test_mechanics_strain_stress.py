@@ -106,3 +106,48 @@ def test_hydrostatic_modulus_rejects_negative_or_nonfinite_k_gpa(bad_k: float):
 
 def test_hydrostatic_modulus_allows_lower_bound_nu_minus_one():
     np.testing.assert_allclose(hydrostatic_modulus_gpa(90.0, -1.0), 30.0, rtol=1e-12)
+
+
+def test_cli_reference_is_manual_when_given(tmp_path, monkeypatch):
+    from peakcomb import cli
+
+    data = tmp_path / "curve.xy"
+    data.write_text("2.30 1\n2.31 8\n2.32 30\n2.33 8\n2.34 1\n", encoding="utf-8")
+    argv = [str(data), "--out", str(tmp_path), "--fwhm", "0.012",
+            "--centers", "2.32", "--device", "cpu", "--nnls-only"]
+    outputs = []
+
+    def export(result, output_dir, session):
+        from types import SimpleNamespace
+
+        outputs.append(result)
+        return SimpleNamespace(output_dir=output_dir)
+
+    monkeypatch.setattr(cli, "export_run", export)
+    assert cli.main(argv + ["--d0", "2.3"]) == 0
+    result = outputs.pop()
+    assert result.session.d0_source == result.mechanics.d0_source == "manual"
+    assert result.mechanics.d0 == 2.3
+    assert result.components[0].strain == pytest.approx(2.32 / 2.3 - 1)
+    assert cli.main(argv) == 0
+    assert outputs.pop().mechanics.d0_source == "peak_max"
+    for value in ("-2", "0", "nan", "inf"):
+        with pytest.raises(SystemExit):
+            cli.main(argv + ["--d0", value])
+    assert outputs == []
+
+
+def test_area_mean_only_normalizes_supported_lattice_spacings():
+    comps = _components([2.30, 2.33, None], [0.2, 0.6, 0.2])
+    report = analyze_components(comps, Session(d0_source="area_weighted"))
+    assert report.d0 == pytest.approx((0.2 * 2.30 + 0.6 * 2.33) / 0.8)
+    assert abs(report.mean_strain) < 1e-14
+    assert comps[-1].strain is None
+
+
+@pytest.mark.parametrize("bad", [0.0, -1.0, np.nan, np.inf])
+def test_mechanics_rejects_invalid_manual_reference_and_modulus(bad):
+    with pytest.raises(ValueError, match="d0"):
+        analyze_components(_components([2.3], [1.0]), Session(d0_source="manual", d0=bad))
+    with pytest.raises(ValueError, match="e_gpa"):
+        hydrostatic_modulus_gpa(bad, 0.33)

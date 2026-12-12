@@ -47,6 +47,8 @@ def hydrostatic_modulus_gpa(e_gpa: float, nu: float, k_gpa: float | None = None)
         if not math.isfinite(k_val) or k_val <= 0.0:
             raise ValueError("k_gpa must be positive and finite when provided.")
         return 3.0 * k_val
+    if not math.isfinite(float(e_gpa)) or float(e_gpa) <= 0:
+        raise ValueError("e_gpa must be positive and finite.")
     nu_val = float(nu)
     if not math.isfinite(nu_val):
         raise ValueError("ν must be finite for hydrostatic conversion.")
@@ -58,20 +60,26 @@ def hydrostatic_modulus_gpa(e_gpa: float, nu: float, k_gpa: float | None = None)
     return float(e_gpa) / denom
 
 
+def valid_spacing(d_a: float | None) -> bool:
+    return d_a is not None and math.isfinite(d_a) and d_a > 0.0
+
+
 def resolve_d0(components: list[Component], session: Session) -> tuple[float, str]:
-    live = [item for item in components if item.area_frac > 0.0 and item.d_a not in (None, 0.0)]
+    live = [item for item in components if item.area_frac > 0.0 and valid_spacing(item.d_a)]
     if not live:
         raise ValueError("No components with d-spacing to define d0.")
     source = (session.d0_source or D0_MANUAL).strip() or D0_MANUAL
     if source == D0_AREA_WEIGHTED:
-        d0 = sum(float(item.area_frac) * float(item.d_a) for item in live)
+        weight = sum(float(item.area_frac) for item in live)
+        d0 = sum(float(item.area_frac) * float(item.d_a) for item in live) / weight
         return d0, D0_AREA_WEIGHTED
     if source == D0_PEAK_MAX:
         strongest = max(live, key=lambda item: item.height)
         return float(strongest.d_a), D0_PEAK_MAX
-    if session.d0 in (None, 0.0) or not math.isfinite(float(session.d0)):
-        strongest = max(live, key=lambda item: item.height)
-        return float(strongest.d_a), D0_PEAK_MAX
+    if source != D0_MANUAL:
+        raise ValueError(f"Unknown d0 source: {source!r}.")
+    if not valid_spacing(session.d0):
+        raise ValueError("Manual d0 must be a positive finite spacing in Å.")
     return float(session.d0), D0_MANUAL
 
 
@@ -88,7 +96,7 @@ def analyze_components(components: list[Component], session: Session) -> StrainS
     )
     live = []
     for item in components:
-        if item.d_a in (None, 0.0):
+        if not valid_spacing(item.d_a):
             item.strain = None
             item.sigma_h_mpa = None
             continue

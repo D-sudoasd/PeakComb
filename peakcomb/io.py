@@ -17,10 +17,14 @@ class SpectrumLoadError(ValueError):
 
 
 def wavelength_from_energy_kev(energy_kev: float) -> float:
+    if not np.isfinite(energy_kev) or energy_kev <= 0:
+        raise SpectrumLoadError("Photon energy must be positive and finite (keV).")
     return X_RAY_KEV_ANGSTROM / float(energy_kev)
 
 
 def energy_from_wavelength_a(wavelength_a: float) -> float:
+    if not np.isfinite(wavelength_a) or wavelength_a <= 0:
+        raise SpectrumLoadError("Wavelength must be positive and finite (Å).")
     return X_RAY_KEV_ANGSTROM / float(wavelength_a)
 
 
@@ -39,21 +43,25 @@ def _parse_row(line: str) -> list[float] | None:
     stripped = line.strip()
     if not stripped or stripped[0] in "#@!;/%":
         return None
-    if "," in stripped and "\t" not in stripped:
-        parts = stripped.replace(";", " ").replace(",", " ").split()
-    else:
-        parts = stripped.replace(",", " ").split()
-    values: list[float] = []
-    for part in parts:
-        try:
-            values.append(float(part))
-        except ValueError:
-            if values:
-                break
-            return None
-    if len(values) < 2:
+    # Preserve field positions. Splitting "2.31,,4" on whitespace after
+    # replacing separators would silently turn the uncertainty into intensity.
+    delimiter = next((sep for sep in (",", "\t", ";") if sep in stripped), None)
+    if delimiter == ";" and len(stripped.split(";", 1)[0].split()) >= 2:
+        # A trailing semicolon can also introduce a comment in whitespace XY.
+        delimiter = None
+    parts = stripped.split(delimiter)
+    if len(parts) < 2:
         return None
-    return values
+    try:
+        x, y = (float(part) if part.strip() else np.nan for part in parts[:2])
+    except ValueError:
+        return None
+    if len(parts) < 3:
+        return [x, y]
+    try:
+        return [x, y, float(parts[2])]
+    except ValueError:
+        return [x, y, np.nan] if delimiter else [x, y]
 
 
 def load_spectrum(
@@ -72,28 +80,27 @@ def load_spectrum(
         parsed = _parse_row(line)
         if parsed is not None:
             rows.append(parsed)
-    if len(rows) >= 3 and len(rows[0]) == 1 and len(rows[1]) == 1:
-        # GSAS .chi style: column-count, npoints, then data.
-        rows = [row for row in rows[2:] if len(row) >= 2]
     if len(rows) < 3:
         raise SpectrumLoadError(f"{file_path.name}: need at least 3 numeric XY rows.")
+    has_sigma = any(len(row) >= 3 for row in rows)
+    if has_sigma:
+        for row in rows:
+            if len(row) == 2:
+                row.append(np.nan)
     array = np.asarray(rows, dtype=float)
-    x = array[:, 0]
-    y = array[:, 1]
-    sigma = array[:, 2] if array.shape[1] >= 3 else None
-    order = np.argsort(x)
-    x = x[order]
-    y = y[order]
-    if sigma is not None:
-        sigma = sigma[order]
-        if not np.all(np.isfinite(sigma)) or np.any(sigma <= 0.0):
-            sigma = None
-    finite = np.isfinite(x) & np.isfinite(y)
-    x, y = x[finite], y[finite]
-    if sigma is not None:
-        sigma = sigma[finite]
-    if x.size < 3:
+    warnings = []
+    finite = np.isfinite(array[:, 0]) & np.isfinite(array[:, 1])
+    if not finite.all():
+        warnings.append(f"Excluded {np.count_nonzero(~finite)} rows with missing x or intensity.")
+        array = array[finite]
+    if len(array) < 3:
         raise SpectrumLoadError(f"{file_path.name}: too few finite points.")
+    array = array[np.argsort(array[:, 0], kind="stable")]
+    x, y = array[:, 0], array[:, 1]
+    sigma = array[:, 2] if has_sigma else None
+    if sigma is not None and (not np.all(np.isfinite(sigma)) or np.any(sigma <= 0.0)):
+        warnings.append("Incomplete or invalid sigma column; QC wssr uses unweighted residuals.")
+        sigma = None
     resolved_wavelength = DEFAULT_WAVELENGTH_A
     resolved_energy = energy_kev
     if wavelength_a is not None:
@@ -113,6 +120,7 @@ def load_spectrum(
         axis=axis,
         wavelength_a=resolved_wavelength,
         energy_kev=resolved_energy,
+        input_warnings=tuple(warnings),
     )
 
 
@@ -122,5 +130,18 @@ def write_xy(path: str | Path, x: np.ndarray, y: np.ndarray) -> Path:
     with out.open("w", encoding="utf-8", newline="\n") as handle:
         handle.write("# PeakComb XY\n")
         for xv, yv in zip(np.asarray(x, dtype=float), np.asarray(y, dtype=float), strict=True):
-            handle.write(f"{xv:.12g}\t{yv:.12g}\n")
+            handle.write(f"{xv:.17g}\t{yv:.17g}\n")
     return out
+
+
+def protect_spectrum(source: str | Path | None, output: Path, names: tuple[str, ...]) -> None:
+    """Refuse aliases of the loaded spectrum before writing any part of a run."""
+    if not source:
+        return
+    original = Path(source).expanduser()
+    if not original.is_file():
+        return
+    for name in names:
+        target = output / name
+        if target.exists() and original.samefile(target):
+            raise ValueError(f"Output {name} would overwrite the input spectrum.")

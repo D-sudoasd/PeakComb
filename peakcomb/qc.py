@@ -7,7 +7,17 @@ from typing import Any
 
 import numpy as np
 
+from .limits import MAX_COND_ELEMENTS
 from .models import Component, QCReport
+
+
+def design_condition(design: np.ndarray) -> float | None:
+    if design.size > MAX_COND_ELEMENTS:
+        return None
+    try:
+        return float(np.linalg.cond(design))
+    except np.linalg.LinAlgError:
+        return None
 
 
 def fwhm_relative_span(components: list[Component]) -> float:
@@ -35,14 +45,13 @@ def build_qc(
     span = fwhm_relative_span(components)
     shared_ok = bool(np.isfinite(span) and span < 1e-8)
     if components:
-        mean_fwhm = float(np.mean([item.fwhm for item in components]))
-        if abs(mean_fwhm - expected_fwhm) > 1e-8 * max(expected_fwhm, 1e-12):
-            if fitter == "preview_nnls":
-                shared_ok = True
-            else:
-                shared_ok = shared_ok and abs(mean_fwhm - expected_fwhm) <= 1e-6 * max(expected_fwhm, 1.0)
-                if not shared_ok:
-                    warnings.append("Fitted FWHM is not identical across components.")
+        valid = all(math.isfinite(item.fwhm) and item.fwhm > 0 for item in components)
+        shared_ok = shared_ok and valid
+        if not shared_ok:
+            warnings.append("Fitted widths must be finite, positive and identical across components.")
+        elif not math.isclose(components[0].fwhm, expected_fwhm, rel_tol=1e-8):
+            shared_ok = False
+            warnings.append("Fitted FWHM differs from the specified shared width.")
     if design_cond is not None and design_cond > 1e8:
         warnings.append(f"Design matrix is ill-conditioned (cond={design_cond:.3g}).")
     if n_empty and components:

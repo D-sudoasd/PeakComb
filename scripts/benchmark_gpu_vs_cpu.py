@@ -406,25 +406,30 @@ def run_benchmark(
     _print_table(records)
 
     # 3. Optional single official_fit round-trip timing if cfityk.exe is present
-    cfityk_info: dict[str, Any] = {"present": False}
     cfityk_exe = detect_cfityk()
+    cfityk_info: dict[str, Any] = {"present": cfityk_exe is not None, "attempted": False}
     if include_official_fit and cfityk_exe is not None:
         with tempfile.TemporaryDirectory() as tmpdir:
             t0 = time.perf_counter()
             fit_res = official_fit(domain_sess, domain_spec, Path(tmpdir) / "cfityk_roundtrip", device="cupy")
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        cfityk_info = {
-            "present": True,
+        cfityk_info.update({
+            "attempted": True,
             "cfityk_path": str(cfityk_exe),
             "fitter": fit_res.fitter,
+            "requested_method": domain_sess.fitting_method,
+            "accepted_method": fit_res.session.fitting_method if fit_res.fitter == "fityk" else None,
+            "warnings": fit_res.qc.warnings,
             "rwp": float(fit_res.qc.rwp),
             "n_components": len(fit_res.components),
             "elapsed_ms": elapsed_ms,
-        }
+        })
         print(
             f"\nOptional official_fit round-trip: fitter={fit_res.fitter}, "
             f"cfityk={cfityk_exe}, rwp={fit_res.qc.rwp:.4g}, elapsed={elapsed_ms:.1f} ms"
         )
+        for warning in fit_res.qc.warnings:
+            print(f"  QC: {warning}")
 
     payload = {
         "devices": {k: {"device_name": v.device_name, "platform_name": v.platform_name} for k, v in gpu_info.items()},
